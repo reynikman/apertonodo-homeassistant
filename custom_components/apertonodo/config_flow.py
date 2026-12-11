@@ -139,7 +139,12 @@ class ApertonodoConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_VERIFY_SSL, default=self._verify_ssl): BooleanSelector(),
             }
         )
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+        return self.async_show_form(
+            step_id="user",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"example_url": "http://apertonodo.local:18088"},
+        )
 
     async def async_step_login(
         self,

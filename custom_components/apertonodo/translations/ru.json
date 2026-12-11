@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Подключение к Apertonodo",
-        "description": "Укажите адрес сервера Apertonodo (например, http://apertonodo.local:18088) и способ входа.",
+        "description": "Укажите адрес сервера Apertonodo (например, {example_url}) и способ входа.",
         "data": {
           "base_url": "Адрес сервера",
           "auth_mode": "Способ входа",

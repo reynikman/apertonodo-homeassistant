@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Connect to Apertonodo",
-        "description": "Enter your Apertonodo server URL (for example, http://apertonodo.local:18088) and choose how to authenticate.",
+        "description": "Enter your Apertonodo server URL (for example, {example_url}) and choose how to authenticate.",
         "data": {
           "base_url": "Server URL",
           "auth_mode": "Authentication method",
