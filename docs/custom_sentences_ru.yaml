@@ -1,0 +1,43 @@
+language: "ru"
+intents:
+  ApertonodoPlayMusic:
+    data:
+      - sentences:
+          - "(включи|поставь|сыграй) [музыку] {query} [на {target_player}]"
+        slots:
+          kind: "search"
+      - sentences:
+          - "(включи|поставь) плейлист {query} [на {target_player}]"
+        slots:
+          kind: "playlist"
+  ApertonodoPlayPodcast:
+    data:
+      - sentences:
+          - "(включи|продолжи) подкаст [{query}] [на {target_player}]"
+  ApertonodoPlayAudiobook:
+    data:
+      - sentences:
+          - "(включи|продолжи) (аудиокнигу|книгу) [{query}] [на {target_player}]"
+  ApertonodoQueueControl:
+    data:
+      - sentences:
+          - "(следующий трек|следующая песня|переключи дальше) [на {target_player}]"
+        slots:
+          action: "next"
+      - sentences:
+          - "(предыдущий трек|предыдущая песня) [на {target_player}]"
+        slots:
+          action: "previous"
+      - sentences:
+          - "(перемешай|включи случайный порядок) [очередь] [на {target_player}]"
+        slots:
+          action: "shuffle"
+      - sentences:
+          - "(очисти|останови) очередь [на {target_player}]"
+        slots:
+          action: "clear"
+lists:
+  query:
+    wildcard: true
+  target_player:
+    wildcard: true

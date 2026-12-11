@@ -1,0 +1,106 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Apertonodo",
+        "description": "Enter your Apertonodo server URL (for example, http://apertonodo.local:18088) and choose how to authenticate.",
+        "data": {
+          "base_url": "Server URL",
+          "auth_mode": "Authentication method",
+          "verify_ssl": "Verify SSL certificate"
+        }
+      },
+      "login": {
+        "title": "Sign in to Apertonodo",
+        "description": "Home Assistant requests a revocable device token and never stores your password.",
+        "data": {
+          "username": "Username",
+          "password": "Password",
+          "device_name": "Device name"
+        }
+      },
+      "api_key": {
+        "title": "Enter Apertonodo API key",
+        "description": "Connect using the shared server API key (one entry per server).",
+        "data": {
+          "api_key": "API key"
+        }
+      },
+      "reauth_login": {
+        "title": "Re-authenticate Apertonodo",
+        "description": "Your Apertonodo device token expired or was revoked. Sign in again with the same account.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "reauth_api_key": {
+        "title": "Update Apertonodo API key",
+        "description": "Your Apertonodo API key was rejected. Enter the updated key.",
+        "data": {
+          "api_key": "API key"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to Apertonodo server.",
+      "invalid_auth": "Invalid credentials.",
+      "invalid_url": "Invalid URL. Use http:// or https:// without credentials or query parameters.",
+      "redirect_blocked": "Server returned an HTTP redirect, which is blocked to protect credentials.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This Apertonodo account is already configured.",
+      "reauth_successful": "Re-authentication succeeded.",
+      "wrong_account": "Signed in with a different Apertonodo account than originally configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Apertonodo options",
+        "description": "Configure target players, audio quality, proxy URL, access control, and optional voice aliases for shared speakers.",
+        "data": {
+          "default_player": "Default media player (for voice & services)",
+          "wrapped_players": "Create queue-aware wrapper media players for",
+          "quality_prefer": "Preferred audio quality",
+          "proxy_base_url": "Override Home Assistant base URL for media proxy (optional)",
+          "allowed_users": "Restrict account to specific Home Assistant users (empty = shared household)",
+          "allow_automations": "Allow user-less automations when restricted to specific users",
+          "default_account": "Use as default account when multiple accounts are accessible",
+          "voice_aliases": "Voice aliases for shared speakers (optional, comma-separated)"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Invalid URL. Use http:// or https:// without credentials or query parameters.",
+      "invalid_voice_aliases": "Invalid voice aliases. Use up to 20 comma-separated plain text aliases (max 40 characters each, no control characters).",
+      "wrapper_not_allowed": "An Apertonodo wrapper entity cannot be selected as a target player."
+    }
+  },
+  "selector": {
+    "auth_mode": {
+      "options": {
+        "bearer": "Username & password (device token)",
+        "api_key": "Server API key"
+      }
+    },
+    "quality_prefer": {
+      "options": {
+        "auto": "Auto (server default)",
+        "lossless": "Prefer lossless",
+        "opus": "Prefer Opus (compact)"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "server_status": {
+        "name": "Server status"
+      },
+      "active_queues": {
+        "name": "Active queues"
+      }
+    }
+  }
+}

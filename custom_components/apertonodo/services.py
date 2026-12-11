@@ -1,0 +1,675 @@
+"""Domain-level services for Apertonodo queue playback and control."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import voluptuous as vol
+from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import Context, HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
+
+from .acl import resolve_entry
+from .api import ApertonodoError, validate_uuid
+from .const import (
+    CONF_DEFAULT_PLAYER,
+    CONF_WRAPPED_PLAYERS,
+    DOMAIN,
+    SERVICE_CLEAR_QUEUE,
+    SERVICE_NEXT_TRACK,
+    SERVICE_PLAY_ALBUM,
+    SERVICE_PLAY_ARTIST,
+    SERVICE_PLAY_AUDIOBOOK,
+    SERVICE_PLAY_PLAYLIST,
+    SERVICE_PLAY_PODCAST,
+    SERVICE_PLAY_SEARCH,
+    SERVICE_PREVIOUS_TRACK,
+    SERVICE_SHUFFLE_QUEUE,
+)
+from .queue import QueueItem
+
+ATTR_ENTRY_ID = "entry_id"
+ATTR_TARGET_PLAYER = "target_player"
+ATTR_QUERY = "query"
+ATTR_PLAYLIST_ID = "playlist_id"
+ATTR_ALBUM_ID = "album_id"
+ATTR_BOOK_ID = "book_id"
+ATTR_SHUFFLE = "shuffle"
+
+
+def unwrap_target_player(hass: HomeAssistant, entity_id: str) -> str:
+    """If entity_id is an Apertonodo wrapper media_player, resolve its real target via exact unique_id."""
+    ent_reg = er.async_get(hass)
+    reg_entry = ent_reg.async_get(entity_id)
+    if reg_entry is None or reg_entry.platform != DOMAIN:
+        return entity_id
+    from homeassistant.util import slugify
+
+    cfg_entries = (
+        [hass.config_entries.async_get_entry(reg_entry.config_entry_id)]
+        if reg_entry.config_entry_id
+        else list(hass.config_entries.async_entries(DOMAIN))
+    )
+    for entry in cfg_entries:
+        if entry is None:
+            continue
+        for wrapped in entry.options.get(CONF_WRAPPED_PLAYERS) or []:
+            short = slugify(str(wrapped).removeprefix(f"{MEDIA_PLAYER_DOMAIN}."))
+            if reg_entry.unique_id == f"{entry.entry_id}_wrap_{short}":
+                return str(wrapped)
+    raise HomeAssistantError(f"Cannot unwrap Apertonodo wrapper entity '{entity_id}'")
+
+
+def resolve_target_player(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    explicit_target: str | None,
+) -> str:
+    """Resolve target media_player entity_id, unwrapping wrappers and checking default_player."""
+    candidate = (explicit_target or "").strip() or str(entry.options.get(CONF_DEFAULT_PLAYER) or "").strip()
+    if not candidate:
+        raise HomeAssistantError(
+            "No target media player specified and no default player configured in Apertonodo options"
+        )
+    resolved = unwrap_target_player(hass, candidate)
+    if hass.states.get(resolved) is None:
+        raise HomeAssistantError(f"Media player '{resolved}' was not found")
+    return resolved
+
+
+def _track_to_item(track: dict[str, Any], *, album_name: str = "", cover: str | None = None) -> QueueItem:
+    return QueueItem(
+        kind="track",
+        title=str(track.get("title") or "Untitled"),
+        artist=str(track.get("artist") or ""),
+        album=album_name or str(track.get("album") or ""),
+        duration_ms=int(track.get("duration_ms") or 0),
+        artwork_path=str(track.get("artwork_url") or cover or "") or None,
+        track_id=str(track["id"]),
+    )
+
+
+async def async_play_search_query(
+    hass: HomeAssistant,
+    *,
+    query: str,
+    target_player: str | None = None,
+    entry_id: str | None = None,
+    shuffle: bool = False,
+    context: Context | None = None,
+) -> QueueItem:
+    """Search Apertonodo catalog and start managed queue playback."""
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+    try:
+        res = await runtime.client.search(query, limit=20)
+    except ApertonodoError as err:
+        raise HomeAssistantError(f"Apertonodo search failed: {err}") from err
+
+    tracks = [t for t in (res.get("tracks") or []) if t.get("id")]
+    if not tracks:
+        artists = res.get("artists") or []
+        if artists and artists[0].get("name"):
+            tracks = await runtime.client.artist_songs(name=str(artists[0]["name"]), limit=30)
+    if not tracks:
+        raise HomeAssistantError(f"Nothing found in Apertonodo for '{query}'")
+
+    items = [_track_to_item(t) for t in tracks if t.get("id")]
+    return await runtime.queue_manager.async_play_items(entry.entry_id, target, items, shuffle=shuffle, context=context)
+
+
+async def async_play_artist_query(
+    hass: HomeAssistant,
+    *,
+    query: str,
+    target_player: str | None = None,
+    entry_id: str | None = None,
+    shuffle: bool = False,
+    context: Context | None = None,
+) -> QueueItem:
+    """Play top songs for a named artist."""
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+    try:
+        tracks = await runtime.client.artist_songs(name=query, limit=30)
+        if not tracks:
+            res = await runtime.client.search(query, limit=10)
+            artists = res.get("artists") or []
+            if artists and artists[0].get("name"):
+                tracks = await runtime.client.artist_songs(name=str(artists[0]["name"]), limit=30)
+    except ApertonodoError as err:
+        raise HomeAssistantError(f"Failed to load artist '{query}': {err}") from err
+
+    items = [_track_to_item(t) for t in tracks if t.get("id")]
+    if not items:
+        raise HomeAssistantError(f"No playable songs found for artist '{query}'")
+    return await runtime.queue_manager.async_play_items(entry.entry_id, target, items, shuffle=shuffle, context=context)
+
+
+async def async_play_album_action(
+    hass: HomeAssistant,
+    *,
+    album_id: str | None = None,
+    query: str | None = None,
+    target_player: str | None = None,
+    entry_id: str | None = None,
+    shuffle: bool = False,
+    context: Context | None = None,
+) -> QueueItem:
+    """Play an album by UUID or by search query."""
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+
+    resolved_album_id = album_id
+    if not resolved_album_id and query:
+        res = await runtime.client.search(query, limit=10)
+        artists = res.get("artists") or []
+        if artists and artists[0].get("name"):
+            artist_data = await runtime.client.artist(name=str(artists[0]["name"]))
+            albums = artist_data.get("albums") or []
+            q_low = query.lower()
+            matched = [a for a in albums if q_low in str(a.get("title", "")).lower()]
+            chosen = matched[0] if matched else (albums[0] if albums else None)
+            if chosen and chosen.get("id"):
+                resolved_album_id = str(chosen["id"])
+
+    if not resolved_album_id:
+        raise HomeAssistantError("Album not found")
+
+    try:
+        data = await runtime.client.album(resolved_album_id)
+    except (ApertonodoError, ValueError) as err:
+        raise HomeAssistantError(f"Failed to load album: {err}") from err
+
+    album = data.get("album") or {}
+    album_title = str(album.get("title") or "")
+    cover = album.get("cover")
+    items = [_track_to_item(t, album_name=album_title, cover=cover) for t in (data.get("tracks") or []) if t.get("id")]
+    if not items:
+        raise HomeAssistantError("Album has no playable tracks")
+    return await runtime.queue_manager.async_play_items(entry.entry_id, target, items, shuffle=shuffle, context=context)
+
+
+async def async_play_playlist_action(
+    hass: HomeAssistant,
+    *,
+    playlist_id: str | None = None,
+    query: str | None = None,
+    target_player: str | None = None,
+    entry_id: str | None = None,
+    shuffle: bool = False,
+    context: Context | None = None,
+) -> QueueItem:
+    """Play favorites or a user playlist by ID or name."""
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+
+    if query and query.strip().lower() in ("favorites", "favourites", "избранное", "любимые", "любимое"):
+        tracks = await runtime.client.favorites()
+        items = [_track_to_item(t) for t in tracks if t.get("id")]
+        if not items:
+            raise HomeAssistantError("Favorites list is empty")
+        return await runtime.queue_manager.async_play_items(
+            entry.entry_id, target, items, shuffle=shuffle, context=context
+        )
+
+    pid = playlist_id
+    if not pid and query:
+        playlists = await runtime.client.playlists()
+        q_low = query.strip().lower()
+        exact = [p for p in playlists if str(p.get("name", "")).strip().lower() == q_low]
+        partial = [p for p in playlists if q_low in str(p.get("name", "")).strip().lower()]
+        matches = exact or partial
+        if not matches:
+            raise HomeAssistantError(f"Playlist '{query}' not found")
+        if len(matches) > 1 and not exact:
+            names = ", ".join(str(p.get("name")) for p in matches[:5])
+            raise HomeAssistantError(f"Multiple playlists match '{query}': {names}")
+        pid = str(matches[0]["id"])
+
+    if not pid:
+        raise HomeAssistantError("Specify playlist_id or playlist name")
+
+    data = await runtime.client.playlist(pid)
+    items = [_track_to_item(t) for t in (data.get("tracks") or []) if t.get("id")]
+    if not items:
+        raise HomeAssistantError("Playlist is empty")
+    return await runtime.queue_manager.async_play_items(entry.entry_id, target, items, shuffle=shuffle, context=context)
+
+
+async def async_play_podcast_action(
+    hass: HomeAssistant,
+    *,
+    query: str | None = None,
+    target_player: str | None = None,
+    entry_id: str | None = None,
+    context: Context | None = None,
+) -> QueueItem:
+    """Resume unfinished podcast or play matching episode from subscriptions."""
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+
+    status = runtime.coordinator.data
+    if status is not None and not status.podcasts_enabled:
+        raise HomeAssistantError("Podcasts feature is disabled on this Apertonodo server")
+
+    q_low = (query or "").strip().lower()
+    if not q_low:
+        cont = await runtime.client.podcast_continue(limit=10)
+        if not cont:
+            cont = await runtime.client.podcast_new(limit=10)
+        if not cont:
+            raise HomeAssistantError("No podcast episodes available to play")
+        ep = cont[0]
+        item = QueueItem(
+            kind="podcast",
+            title=str(ep.get("title") or "Podcast Episode"),
+            artist=str(ep.get("feed_title") or ""),
+            duration_ms=int(ep.get("duration_ms") or 0),
+            external_artwork_url=str(ep.get("image") or "") or None,
+            feed_url=str(ep.get("feed_url") or ""),
+            episode_guid=str(ep.get("guid") or ""),
+            audio_url=str(ep.get("audio_url") or ""),
+            audio_type=str(ep.get("audio_type") or "audio/mpeg"),
+            resume_position_ms=int(ep.get("position_ms") or 0),
+        )
+        return await runtime.queue_manager.async_play_items(entry.entry_id, target, [item], context=context)
+
+    # Search continue list first, then subscribed feeds.
+    cont = await runtime.client.podcast_continue(limit=20)
+    for ep in cont:
+        hay = f"{ep.get('feed_title', '')} {ep.get('title', '')}".lower()
+        if q_low in hay and ep.get("audio_url"):
+            item = QueueItem(
+                kind="podcast",
+                title=str(ep.get("title") or "Podcast Episode"),
+                artist=str(ep.get("feed_title") or ""),
+                duration_ms=int(ep.get("duration_ms") or 0),
+                external_artwork_url=str(ep.get("image") or "") or None,
+                feed_url=str(ep.get("feed_url") or ""),
+                episode_guid=str(ep.get("guid") or ""),
+                audio_url=str(ep.get("audio_url") or ""),
+                audio_type=str(ep.get("audio_type") or "audio/mpeg"),
+                resume_position_ms=int(ep.get("position_ms") or 0),
+            )
+            return await runtime.queue_manager.async_play_items(entry.entry_id, target, [item], context=context)
+
+    subs = await runtime.client.podcasts()
+    matched_sub = next(
+        (s for s in subs if q_low in f"{s.get('title', '')} {s.get('author', '')}".lower()),
+        None,
+    )
+    if matched_sub is None:
+        raise HomeAssistantError(f"Subscribed podcast '{query}' not found")
+    feed_url = str(matched_sub["feed_url"])
+    eps = await runtime.client.podcast_episodes(feed_url, limit=20)
+    items = [
+        QueueItem(
+            kind="podcast",
+            title=str(ep.get("title") or "Episode"),
+            artist=str(matched_sub.get("title") or ""),
+            duration_ms=int(ep.get("duration_ms") or 0),
+            external_artwork_url=str(ep.get("image") or matched_sub.get("image") or "") or None,
+            feed_url=feed_url,
+            episode_guid=str(ep.get("guid") or ""),
+            audio_url=str(ep.get("audio_url") or ""),
+            audio_type=str(ep.get("audio_type") or "audio/mpeg"),
+        )
+        for ep in eps
+        if ep.get("audio_url")
+    ]
+    if not items:
+        raise HomeAssistantError(f"Podcast '{matched_sub.get('title')}' has no playable episodes")
+    return await runtime.queue_manager.async_play_items(entry.entry_id, target, items, context=context)
+
+
+async def async_play_audiobook_action(
+    hass: HomeAssistant,
+    *,
+    book_id: str | None = None,
+    query: str | None = None,
+    target_player: str | None = None,
+    entry_id: str | None = None,
+    context: Context | None = None,
+) -> QueueItem:
+    """Resume last unfinished audiobook or play a specific book from the shelf with saved position."""
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+
+    status = runtime.coordinator.data
+    if status is not None and not status.books_enabled:
+        raise HomeAssistantError("Audiobooks feature is disabled on this Apertonodo server")
+
+    shelf = await runtime.client.books_shelf()
+    if not shelf:
+        raise HomeAssistantError("Audiobook shelf is empty")
+
+    positions = await runtime.client.books_positions()
+    pos_by_book: dict[str, dict[str, Any]] = {}
+    for p in positions:
+        bid = str(p.get("book_id") or "")
+        if bid:
+            pos_by_book[bid] = p
+
+    chosen_book: dict[str, Any] | None = None
+    if book_id:
+        norm_bid = validate_uuid(book_id)
+        chosen_book = next((b for b in shelf if str(b.get("id")) == norm_bid), None)
+    elif query:
+        q_low = query.strip().lower()
+        chosen_book = next(
+            (b for b in shelf if q_low in f"{b.get('title', '')} {b.get('author', '')}".lower()),
+            None,
+        )
+    else:
+        # Pick most recently updated unfinished book, else most recently shelved book.
+        unfinished = [
+            (pos_by_book[str(b["id"])].get("updated_at", ""), b)
+            for b in shelf
+            if str(b.get("id")) in pos_by_book and not pos_by_book[str(b["id"])].get("finished")
+        ]
+        if unfinished:
+            unfinished.sort(key=lambda pair: str(pair[0]), reverse=True)
+            chosen_book = unfinished[0][1]
+        else:
+            chosen_book = shelf[0]
+
+    if chosen_book is None:
+        raise HomeAssistantError("Requested audiobook not found on shelf")
+
+    bid = str(chosen_book["id"])
+    details = await runtime.client.book_details(bid)
+    book_meta = details.get("book") or chosen_book
+    parts = details.get("parts") or []
+    total_parts = int(book_meta.get("parts") or len(parts) or 1)
+
+    saved = pos_by_book.get(bid)
+    start_part = int(saved["part"]) if saved and not saved.get("finished") and saved.get("part") else 1
+    resume_ms = int(saved.get("position_ms") or 0) if saved and not saved.get("finished") else 0
+
+    part_numbers = [int(p["number"]) for p in parts if isinstance(p.get("number"), int)] or list(
+        range(1, total_parts + 1)
+    )
+    items: list[QueueItem] = []
+    start_idx = 0
+    for idx, pnum in enumerate(part_numbers):
+        if pnum == start_part:
+            start_idx = idx
+        items.append(
+            QueueItem(
+                kind="book_part",
+                title=f"{book_meta.get('title', 'Audiobook')} — Part {pnum}",
+                artist=str(book_meta.get("author") or ""),
+                album=str(book_meta.get("title") or ""),
+                book_id=bid,
+                book_part=pnum,
+                book_total_parts=total_parts,
+                resume_position_ms=resume_ms if pnum == start_part else 0,
+            )
+        )
+
+    return await runtime.queue_manager.async_play_items(
+        entry.entry_id, target, items, start_index=start_idx, context=context
+    )
+
+
+async def async_play_media_source_identifier(
+    hass: HomeAssistant,
+    identifier: str,
+    target_player: str,
+    *,
+    context: Context | None = None,
+) -> QueueItem:
+    """Launch managed QueueManager playback from a media-source://apertonodo/<ident> path."""
+    parts = identifier.strip("/").split("/")
+    if len(parts) < 3:
+        raise HomeAssistantError("Invalid Apertonodo media identifier")
+    entry_id, kind = parts[0], parts[1]
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+
+    if kind == "track":
+        tid = validate_uuid(parts[2])
+        item = QueueItem(kind="track", title="Track", track_id=tid)
+        return await runtime.queue_manager.async_play_items(entry.entry_id, target, [item], context=context)
+    if kind == "playlists":
+        return await async_play_playlist_action(
+            hass, playlist_id=parts[2], target_player=target, entry_id=entry.entry_id, context=context
+        )
+    if kind == "album":
+        return await async_play_album_action(
+            hass, album_id=parts[2], target_player=target, entry_id=entry.entry_id, context=context
+        )
+    if kind == "book_part" and len(parts) >= 4:
+        book_id = validate_uuid(parts[2])
+        part_num = int(parts[3])
+        details = await runtime.client.book_details(book_id)
+        book_meta = details.get("book") or {}
+        total_parts = int(book_meta.get("parts") or len(details.get("parts") or []) or part_num)
+        items = [
+            QueueItem(
+                kind="book_part",
+                title=f"{book_meta.get('title', 'Audiobook')} — Part {p}",
+                artist=str(book_meta.get("author") or ""),
+                album=str(book_meta.get("title") or ""),
+                book_id=book_id,
+                book_part=p,
+                book_total_parts=total_parts,
+            )
+            for p in range(1, total_parts + 1)
+        ]
+        return await runtime.queue_manager.async_play_items(
+            entry.entry_id, target, items, start_index=max(0, part_num - 1), context=context
+        )
+    if kind == "podcast_ep":
+        ep_ref = runtime.podcast_refs.get_episode(entry.entry_id, parts[2])
+        if ep_ref is None:
+            raise HomeAssistantError("Podcast episode reference expired")
+        item = QueueItem(
+            kind="podcast",
+            title=ep_ref.title,
+            duration_ms=ep_ref.duration_ms,
+            feed_url=ep_ref.feed_url,
+            episode_guid=ep_ref.guid,
+            audio_url=ep_ref.audio_url,
+            audio_type=ep_ref.audio_type,
+        )
+        return await runtime.queue_manager.async_play_items(entry.entry_id, target, [item], context=context)
+
+    raise HomeAssistantError(f"Unsupported Apertonodo media identifier kind: {kind}")
+
+
+def _queue_control_target(hass: HomeAssistant, call: ServiceCall) -> tuple[str, str, Any]:
+    explicit = call.data.get(ATTR_TARGET_PLAYER)
+    entry, runtime = resolve_entry(hass, entry_id=call.data.get(ATTR_ENTRY_ID), context=call.context)
+    target = resolve_target_player(hass, entry, explicit)
+    return target, entry.entry_id, runtime
+
+
+def async_register_services(hass: HomeAssistant) -> None:
+    """Register domain services once across all config entries."""
+    if hass.services.has_service(DOMAIN, SERVICE_PLAY_SEARCH):
+        return
+
+    async def _handle_play_search(call: ServiceCall) -> None:
+        await async_play_search_query(
+            hass,
+            query=call.data[ATTR_QUERY],
+            target_player=call.data.get(ATTR_TARGET_PLAYER),
+            entry_id=call.data.get(ATTR_ENTRY_ID),
+            shuffle=bool(call.data.get(ATTR_SHUFFLE, False)),
+            context=call.context,
+        )
+
+    async def _handle_play_artist(call: ServiceCall) -> None:
+        await async_play_artist_query(
+            hass,
+            query=call.data[ATTR_QUERY],
+            target_player=call.data.get(ATTR_TARGET_PLAYER),
+            entry_id=call.data.get(ATTR_ENTRY_ID),
+            shuffle=bool(call.data.get(ATTR_SHUFFLE, False)),
+            context=call.context,
+        )
+
+    async def _handle_play_album(call: ServiceCall) -> None:
+        await async_play_album_action(
+            hass,
+            album_id=call.data.get(ATTR_ALBUM_ID),
+            query=call.data.get(ATTR_QUERY),
+            target_player=call.data.get(ATTR_TARGET_PLAYER),
+            entry_id=call.data.get(ATTR_ENTRY_ID),
+            shuffle=bool(call.data.get(ATTR_SHUFFLE, False)),
+            context=call.context,
+        )
+
+    async def _handle_play_playlist(call: ServiceCall) -> None:
+        await async_play_playlist_action(
+            hass,
+            playlist_id=call.data.get(ATTR_PLAYLIST_ID),
+            query=call.data.get(ATTR_QUERY),
+            target_player=call.data.get(ATTR_TARGET_PLAYER),
+            entry_id=call.data.get(ATTR_ENTRY_ID),
+            shuffle=bool(call.data.get(ATTR_SHUFFLE, False)),
+            context=call.context,
+        )
+
+    async def _handle_play_podcast(call: ServiceCall) -> None:
+        await async_play_podcast_action(
+            hass,
+            query=call.data.get(ATTR_QUERY),
+            target_player=call.data.get(ATTR_TARGET_PLAYER),
+            entry_id=call.data.get(ATTR_ENTRY_ID),
+            context=call.context,
+        )
+
+    async def _handle_play_audiobook(call: ServiceCall) -> None:
+        await async_play_audiobook_action(
+            hass,
+            book_id=call.data.get(ATTR_BOOK_ID),
+            query=call.data.get(ATTR_QUERY),
+            target_player=call.data.get(ATTR_TARGET_PLAYER),
+            entry_id=call.data.get(ATTR_ENTRY_ID),
+            context=call.context,
+        )
+
+    async def _handle_next(call: ServiceCall) -> None:
+        target, entry_id, runtime = _queue_control_target(hass, call)
+        await runtime.queue_manager.async_next(target, context=call.context, only_entry_id=entry_id)
+
+    async def _handle_previous(call: ServiceCall) -> None:
+        target, entry_id, runtime = _queue_control_target(hass, call)
+        await runtime.queue_manager.async_previous(target, context=call.context, only_entry_id=entry_id)
+
+    async def _handle_shuffle(call: ServiceCall) -> None:
+        target, entry_id, runtime = _queue_control_target(hass, call)
+        await runtime.queue_manager.async_set_shuffle(
+            target, bool(call.data[ATTR_SHUFFLE]), context=call.context, only_entry_id=entry_id
+        )
+
+    async def _handle_clear(call: ServiceCall) -> None:
+        target, entry_id, runtime = _queue_control_target(hass, call)
+        await runtime.queue_manager.async_clear(target, context=call.context, only_entry_id=entry_id)
+
+    base_fields = {
+        vol.Optional(ATTR_TARGET_PLAYER): cv.entity_id,
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+    }
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PLAY_SEARCH,
+        _handle_play_search,
+        schema=vol.Schema(
+            {
+                vol.Required(ATTR_QUERY): cv.string,
+                vol.Optional(ATTR_SHUFFLE, default=False): cv.boolean,
+                **base_fields,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PLAY_ARTIST,
+        _handle_play_artist,
+        schema=vol.Schema(
+            {
+                vol.Required(ATTR_QUERY): cv.string,
+                vol.Optional(ATTR_SHUFFLE, default=False): cv.boolean,
+                **base_fields,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PLAY_ALBUM,
+        _handle_play_album,
+        schema=vol.Schema(
+            {
+                vol.Optional(ATTR_ALBUM_ID): cv.string,
+                vol.Optional(ATTR_QUERY): cv.string,
+                vol.Optional(ATTR_SHUFFLE, default=False): cv.boolean,
+                **base_fields,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PLAY_PLAYLIST,
+        _handle_play_playlist,
+        schema=vol.Schema(
+            {
+                vol.Optional(ATTR_PLAYLIST_ID): cv.string,
+                vol.Optional(ATTR_QUERY): cv.string,
+                vol.Optional(ATTR_SHUFFLE, default=False): cv.boolean,
+                **base_fields,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PLAY_PODCAST,
+        _handle_play_podcast,
+        schema=vol.Schema({vol.Optional(ATTR_QUERY): cv.string, **base_fields}),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PLAY_AUDIOBOOK,
+        _handle_play_audiobook,
+        schema=vol.Schema(
+            {
+                vol.Optional(ATTR_BOOK_ID): cv.string,
+                vol.Optional(ATTR_QUERY): cv.string,
+                **base_fields,
+            }
+        ),
+    )
+    hass.services.async_register(DOMAIN, SERVICE_NEXT_TRACK, _handle_next, schema=vol.Schema(base_fields))
+    hass.services.async_register(DOMAIN, SERVICE_PREVIOUS_TRACK, _handle_previous, schema=vol.Schema(base_fields))
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SHUFFLE_QUEUE,
+        _handle_shuffle,
+        schema=vol.Schema({vol.Required(ATTR_SHUFFLE): cv.boolean, **base_fields}),
+    )
+    hass.services.async_register(DOMAIN, SERVICE_CLEAR_QUEUE, _handle_clear, schema=vol.Schema(base_fields))
+
+
+def async_unregister_services(hass: HomeAssistant) -> None:
+    """Remove domain services when the last config entry unloads."""
+    for svc in (
+        SERVICE_PLAY_SEARCH,
+        SERVICE_PLAY_ARTIST,
+        SERVICE_PLAY_ALBUM,
+        SERVICE_PLAY_PLAYLIST,
+        SERVICE_PLAY_PODCAST,
+        SERVICE_PLAY_AUDIOBOOK,
+        SERVICE_NEXT_TRACK,
+        SERVICE_PREVIOUS_TRACK,
+        SERVICE_SHUFFLE_QUEUE,
+        SERVICE_CLEAR_QUEUE,
+    ):
+        if hass.services.has_service(DOMAIN, svc):
+            hass.services.async_remove(DOMAIN, svc)

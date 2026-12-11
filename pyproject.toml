@@ -1,0 +1,24 @@
+[project]
+name = "apertonodo-homeassistant"
+version = "0.1.0"
+description = "Native Home Assistant custom integration for Apertonodo music, podcasts, and audiobooks server"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.14.2"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py314"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S107", "S108", "S311"]
