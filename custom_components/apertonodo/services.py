@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -15,6 +16,10 @@ from homeassistant.helpers import entity_registry as er
 from .acl import resolve_entry
 from .api import ApertonodoError, validate_uuid
 from .const import (
+    AUTO_CONTINUE_ARTIST,
+    AUTO_CONTINUE_CHOICES,
+    AUTO_CONTINUE_MIX,
+    CONF_AUTO_CONTINUE,
     CONF_DEFAULT_PLAYER,
     CONF_WRAPPED_PLAYERS,
     DOMAIN,
@@ -28,16 +33,31 @@ from .const import (
     SERVICE_PLAY_SEARCH,
     SERVICE_PREVIOUS_TRACK,
     SERVICE_SHUFFLE_QUEUE,
+    SERVICE_TRANSFER_PLAYBACK,
 )
 from .queue import QueueItem
 
 ATTR_ENTRY_ID = "entry_id"
 ATTR_TARGET_PLAYER = "target_player"
+ATTR_SOURCE_PLAYER = "source_player"
+ATTR_WAKE_REMOTE = "wake_remote"
+ATTR_WAKE_MAC = "wake_mac"
 ATTR_QUERY = "query"
 ATTR_PLAYLIST_ID = "playlist_id"
 ATTR_ALBUM_ID = "album_id"
 ATTR_BOOK_ID = "book_id"
 ATTR_SHUFFLE = "shuffle"
+
+_SEARCH_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_BRACKET_SEGMENT_RE = re.compile(r"[\(\[]([^\)\]]+)[\)\]]")
+_COVER_MARKER_RE = re.compile(
+    r"(?:"
+    r"\bcovers?\b|\btributes?\b|\bkaraoke\b|\binstrumentals?\b|\bremixe?s?\b|\blullab(?:y|ies)\b"
+    r"|\b8[-\s]?bit\b|\bpiano\s+version\b|\bacoustic\s+cover\b"
+    r"|\bкавер\w*|\bтрибьют\w*|\bкараоке\b|\bинструментал\w*|\bремикс\w*"
+    r")",
+    re.UNICODE,
+)
 
 
 def unwrap_target_player(hass: HomeAssistant, entity_id: str) -> str:
@@ -84,12 +104,56 @@ def _track_to_item(track: dict[str, Any], *, album_name: str = "", cover: str | 
     return QueueItem(
         kind="track",
         title=str(track.get("title") or "Untitled"),
-        artist=str(track.get("artist") or ""),
-        album=album_name or str(track.get("album") or ""),
+        artist=str(track.get("artist") or track.get("artist_name") or ""),
+        album=album_name or str(track.get("album") or track.get("album_title") or ""),
         duration_ms=int(track.get("duration_ms") or 0),
         artwork_path=str(track.get("artwork_url") or cover or "") or None,
         track_id=str(track["id"]),
     )
+
+
+def _norm_search_text(value: str) -> str:
+    """Casefold and fold Cyrillic 'ё' to 'е' for consistent search matching."""
+    return value.casefold().replace("ё", "е")
+
+
+def _rank_search_tracks(query: str, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prefer original artist matches and penalize covers/tributes/karaoke unless explicitly requested."""
+    q_norm = _norm_search_text(query).strip()
+    raw_tokens = _SEARCH_TOKEN_RE.findall(q_norm)
+    q_tokens = list(dict.fromkeys(tok for tok in raw_tokens if len(tok) >= 2))
+    if not q_tokens:
+        q_tokens = list(dict.fromkeys(raw_tokens))
+    wants_cover = bool(_COVER_MARKER_RE.search(q_norm))
+
+    def _score(idx_track: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int, int, int, int]:
+        idx, track = idx_track
+        title = _norm_search_text(str(track.get("title") or "")).strip()
+        artist = _norm_search_text(str(track.get("artist") or track.get("artist_name") or "")).strip()
+        a_tokens = set(_SEARCH_TOKEN_RE.findall(artist))
+        t_tokens = set(_SEARCH_TOKEN_RE.findall(title))
+        artist_hits = sum(1 for tok in q_tokens if tok in a_tokens)
+        title_hits = sum(1 for tok in q_tokens if tok in t_tokens)
+
+        is_cover = 0
+        if not wants_cover:
+            if _COVER_MARKER_RE.search(title) or _COVER_MARKER_RE.search(artist):
+                is_cover = 1
+            elif artist_hits == 0 and q_tokens:
+                # e.g. "Nothing Else Matters (Metallica)" by a cover artist
+                for seg in _BRACKET_SEGMENT_RE.findall(title):
+                    seg_tokens = set(_SEARCH_TOKEN_RE.findall(seg))
+                    if any(tok in seg_tokens for tok in q_tokens):
+                        is_cover = 1
+                        break
+
+        has_artist = 1 if artist_hits > 0 else 0
+        both_hit = 1 if (artist_hits > 0 and title_hits > 0) else 0
+        exact_match = 1 if (q_norm and (artist == q_norm or title == q_norm)) else 0
+        clean_title = 1 if ("(" not in title and "[" not in title) else 0
+        return (-is_cover, has_artist, both_hit, exact_match, artist_hits + title_hits, clean_title, -idx)
+
+    return [track for _, track in sorted(enumerate(tracks), key=_score, reverse=True)]
 
 
 async def async_play_search_query(
@@ -109,7 +173,7 @@ async def async_play_search_query(
     except ApertonodoError as err:
         raise HomeAssistantError(f"Apertonodo search failed: {err}") from err
 
-    tracks = [t for t in (res.get("tracks") or []) if t.get("id")]
+    tracks = _rank_search_tracks(query, [t for t in (res.get("tracks") or []) if t.get("id")])
     if not tracks:
         artists = res.get("artists") or []
         if artists and artists[0].get("name"):
@@ -118,7 +182,19 @@ async def async_play_search_query(
         raise HomeAssistantError(f"Nothing found in Apertonodo for '{query}'")
 
     items = [_track_to_item(t) for t in tracks if t.get("id")]
-    return await runtime.queue_manager.async_play_items(entry.entry_id, target, items, shuffle=shuffle, context=context)
+    raw_ac = str(entry.options.get(CONF_AUTO_CONTINUE) or AUTO_CONTINUE_MIX)
+    ac_mode = raw_ac if raw_ac in AUTO_CONTINUE_CHOICES else AUTO_CONTINUE_MIX
+    seed_artist = items[0].artist if items and items[0].artist else None
+    play_list = [items[0]] if (ac_mode in (AUTO_CONTINUE_MIX, AUTO_CONTINUE_ARTIST) and seed_artist) else items
+    return await runtime.queue_manager.async_play_items(
+        entry.entry_id,
+        target,
+        play_list,
+        shuffle=shuffle,
+        context=context,
+        auto_continue_mode=ac_mode,
+        seed_artist=seed_artist,
+    )
 
 
 async def async_play_artist_query(
@@ -573,6 +649,26 @@ def async_register_services(hass: HomeAssistant) -> None:
         target, entry_id, runtime = _queue_control_target(hass, call)
         await runtime.queue_manager.async_clear(target, context=call.context, only_entry_id=entry_id)
 
+    async def _handle_transfer(call: ServiceCall) -> None:
+        target = unwrap_target_player(hass, str(call.data[ATTR_TARGET_PLAYER]))
+        raw_source = call.data.get(ATTR_SOURCE_PLAYER)
+        source = unwrap_target_player(hass, str(raw_source)) if raw_source else None
+        wake_remote = call.data.get(ATTR_WAKE_REMOTE)
+        wake_mac = call.data.get(ATTR_WAKE_MAC)
+
+        domain_data = hass.data.get(DOMAIN)
+        queue_manager = getattr(domain_data, "queue_manager", None)
+        if queue_manager is None:
+            raise HomeAssistantError("Apertonodo integration is not loaded")
+
+        await queue_manager.async_transfer_queue(
+            target,
+            source_entity_id=source,
+            wake_remote=str(wake_remote) if wake_remote else None,
+            wake_mac=str(wake_mac) if wake_mac else None,
+            context=call.context,
+        )
+
     base_fields = {
         vol.Optional(ATTR_TARGET_PLAYER): cv.entity_id,
         vol.Optional(ATTR_ENTRY_ID): cv.string,
@@ -655,6 +751,19 @@ def async_register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema({vol.Required(ATTR_SHUFFLE): cv.boolean, **base_fields}),
     )
     hass.services.async_register(DOMAIN, SERVICE_CLEAR_QUEUE, _handle_clear, schema=vol.Schema(base_fields))
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_TRANSFER_PLAYBACK,
+        _handle_transfer,
+        schema=vol.Schema(
+            {
+                vol.Required(ATTR_TARGET_PLAYER): cv.entity_id,
+                vol.Optional(ATTR_SOURCE_PLAYER): cv.entity_id,
+                vol.Optional(ATTR_WAKE_REMOTE): cv.entity_id,
+                vol.Optional(ATTR_WAKE_MAC): cv.string,
+            }
+        ),
+    )
 
 
 def async_unregister_services(hass: HomeAssistant) -> None:
@@ -670,6 +779,7 @@ def async_unregister_services(hass: HomeAssistant) -> None:
         SERVICE_PREVIOUS_TRACK,
         SERVICE_SHUFFLE_QUEUE,
         SERVICE_CLEAR_QUEUE,
+        SERVICE_TRANSFER_PLAYBACK,
     ):
         if hass.services.has_service(DOMAIN, svc):
             hass.services.async_remove(DOMAIN, svc)

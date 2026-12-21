@@ -42,10 +42,13 @@ from .api import (
 from .const import (
     AUTH_MODE_API_KEY,
     AUTH_MODE_BEARER,
+    AUTO_CONTINUE_CHOICES,
+    AUTO_CONTINUE_MIX,
     CONF_ALLOW_AUTOMATIONS,
     CONF_ALLOWED_USERS,
     CONF_API_KEY,
     CONF_AUTH_MODE,
+    CONF_AUTO_CONTINUE,
     CONF_BASE_URL,
     CONF_DEFAULT_ACCOUNT,
     CONF_DEFAULT_PLAYER,
@@ -123,9 +126,7 @@ class ApertonodoConfigFlow(ConfigFlow, domain=DOMAIN):
         url_key = vol.Required(CONF_BASE_URL, default=self._base_url) if self._base_url else vol.Required(CONF_BASE_URL)
         schema = vol.Schema(
             {
-                url_key: TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.URL)
-                ),
+                url_key: TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
                 vol.Required(CONF_AUTH_MODE, default=AUTH_MODE_BEARER): SelectSelector(
                     SelectSelectorConfig(
                         options=[
@@ -402,12 +403,15 @@ class ApertonodoOptionsFlow(OptionsFlow):
                 errors[CONF_VOICE_ALIASES] = "invalid_voice_aliases"
 
             if not errors:
+                raw_ac = str(user_input.get(CONF_AUTO_CONTINUE) or AUTO_CONTINUE_MIX)
+                auto_continue = raw_ac if raw_ac in AUTO_CONTINUE_CHOICES else AUTO_CONTINUE_MIX
                 return self.async_create_entry(
                     title="",
                     data={
                         CONF_DEFAULT_PLAYER: default_player,
                         CONF_WRAPPED_PLAYERS: list(dict.fromkeys(wrapped)),
                         CONF_QUALITY_PREFER: str(user_input.get(CONF_QUALITY_PREFER) or QUALITY_AUTO),
+                        CONF_AUTO_CONTINUE: auto_continue,
                         CONF_PROXY_BASE_URL: proxy_base_url,
                         CONF_ALLOWED_USERS: list(dict.fromkeys(allowed_users)),
                         CONF_ALLOW_AUTOMATIONS: bool(user_input.get(CONF_ALLOW_AUTOMATIONS, False)),
@@ -415,11 +419,13 @@ class ApertonodoOptionsFlow(OptionsFlow):
                         CONF_VOICE_ALIASES: parsed_aliases,
                     },
                 )
+            raw_ac_err = str(user_input.get(CONF_AUTO_CONTINUE) or opts.get(CONF_AUTO_CONTINUE) or AUTO_CONTINUE_MIX)
             opts = {
                 **opts,
                 CONF_DEFAULT_PLAYER: default_player,
                 CONF_WRAPPED_PLAYERS: wrapped,
                 CONF_QUALITY_PREFER: str(user_input.get(CONF_QUALITY_PREFER) or QUALITY_AUTO),
+                CONF_AUTO_CONTINUE: raw_ac_err if raw_ac_err in AUTO_CONTINUE_CHOICES else AUTO_CONTINUE_MIX,
                 CONF_PROXY_BASE_URL: proxy_base_url,
                 CONF_ALLOWED_USERS: allowed_users,
                 CONF_ALLOW_AUTOMATIONS: bool(user_input.get(CONF_ALLOW_AUTOMATIONS, False)),
@@ -462,6 +468,16 @@ class ApertonodoOptionsFlow(OptionsFlow):
                         options=[SelectOptionDict(value=q, label=q) for q in QUALITY_CHOICES],
                         mode=SelectSelectorMode.DROPDOWN,
                         translation_key="quality_prefer",
+                    )
+                ),
+                vol.Optional(
+                    CONF_AUTO_CONTINUE,
+                    default=opts.get(CONF_AUTO_CONTINUE, AUTO_CONTINUE_MIX),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[SelectOptionDict(value=m, label=m) for m in AUTO_CONTINUE_CHOICES],
+                        mode=SelectSelectorMode.DROPDOWN,
+                        translation_key="auto_continue",
                     )
                 ),
                 proxy_url_key: TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),

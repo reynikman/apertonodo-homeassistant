@@ -101,7 +101,7 @@ class ApertonodoRuntimeData:
                 self._reauth_triggered = True
                 self.proxy_store.revoke_entry(self.entry.entry_id)
                 self.entry.async_start_reauth(self.hass)
-            except (ApertonodoError, asyncio.CancelledError):
+            except ApertonodoError, asyncio.CancelledError:
                 return
 
 

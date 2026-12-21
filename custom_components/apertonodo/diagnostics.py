@@ -9,8 +9,10 @@ from homeassistant.core import HomeAssistant
 
 from .acl import get_allowed_users, get_voice_aliases
 from .const import (
+    AUTO_CONTINUE_MIX,
     CONF_ALLOW_AUTOMATIONS,
     CONF_AUTH_MODE,
+    CONF_AUTO_CONTINUE,
     CONF_DEFAULT_ACCOUNT,
     CONF_DEFAULT_PLAYER,
     CONF_PROXY_BASE_URL,
@@ -44,6 +46,7 @@ async def async_get_config_entry_diagnostics(
         "verify_ssl": bool(entry.data.get(CONF_VERIFY_SSL, True)),
         "options": {
             "quality_prefer": str(entry.options.get(CONF_QUALITY_PREFER, QUALITY_AUTO)),
+            "auto_continue": str(entry.options.get(CONF_AUTO_CONTINUE, AUTO_CONTINUE_MIX)),
             "has_default_player": bool(entry.options.get(CONF_DEFAULT_PLAYER)),
             "wrapped_players_count": len(entry.options.get(CONF_WRAPPED_PLAYERS) or []),
             "has_proxy_base_url": bool(entry.options.get(CONF_PROXY_BASE_URL)),

@@ -1,240 +1,202 @@
 play_search:
-  name: Play search
-  description: Search Apertonodo catalog and start queue playback on a media player.
   fields:
     query:
-      name: Query
-      description: Track, artist, or keyword to search.
       required: true
       selector:
         text:
     target_player:
-      name: Target media player
-      description: Target media_player entity (uses configured default player if omitted).
       required: false
       selector:
         entity:
           domain: media_player
     shuffle:
-      name: Shuffle
-      description: Shuffle queued results.
       required: false
       default: false
       selector:
         boolean:
     entry_id:
-      name: Account entry ID
-      description: Optional Apertonodo config entry ID when multiple accounts exist.
       required: false
       selector:
         text:
 
 play_artist:
-  name: Play artist
-  description: Play top tracks by an artist from Apertonodo.
   fields:
     query:
-      name: Artist name
       required: true
       selector:
         text:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     shuffle:
-      name: Shuffle
       required: false
       default: false
       selector:
         boolean:
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 play_album:
-  name: Play album
-  description: Play an album by UUID or search query from Apertonodo.
   fields:
     album_id:
-      name: Album UUID
       required: false
       selector:
         text:
     query:
-      name: Album or artist query
       required: false
       selector:
         text:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     shuffle:
-      name: Shuffle
       required: false
       default: false
       selector:
         boolean:
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 play_playlist:
-  name: Play playlist
-  description: Play a user playlist (or Favorites) from Apertonodo.
   fields:
     playlist_id:
-      name: Playlist UUID
       required: false
       selector:
         text:
     query:
-      name: Playlist name
-      description: Playlist name or 'Favorites' / 'Избранное'.
       required: false
       selector:
         text:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     shuffle:
-      name: Shuffle
       required: false
       default: false
       selector:
         boolean:
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 play_podcast:
-  name: Play podcast
-  description: Resume the latest unfinished podcast episode or play a subscribed podcast.
   fields:
     query:
-      name: Podcast or episode query
-      description: Leave empty to continue the latest unfinished episode.
       required: false
       selector:
         text:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 play_audiobook:
-  name: Play audiobook
-  description: Resume the latest unfinished audiobook or play a shelved book from its saved chapter and position.
   fields:
     book_id:
-      name: Book UUID
       required: false
       selector:
         text:
     query:
-      name: Book title or author
-      description: Leave empty to continue the latest unfinished book on your shelf.
       required: false
       selector:
         text:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 next_track:
-  name: Next track
-  description: Advance to the next item in the active Apertonodo queue.
   fields:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 previous_track:
-  name: Previous track
-  description: Go to the previous item (or restart current) in the active Apertonodo queue.
   fields:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 shuffle_queue:
-  name: Shuffle queue
-  description: Enable or disable shuffle on the remaining Apertonodo queue.
   fields:
     shuffle:
-      name: Shuffle
       required: true
       selector:
         boolean:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     entry_id:
-      name: Account entry ID
       required: false
       selector:
         text:
 
 clear_queue:
-  name: Clear queue
-  description: Clear the active Apertonodo queue and release control of the target player.
   fields:
     target_player:
-      name: Target media player
       required: false
       selector:
         entity:
           domain: media_player
     entry_id:
-      name: Account entry ID
       required: false
+      selector:
+        text:
+
+transfer_playback:
+  fields:
+    target_player:
+      required: true
+      selector:
+        entity:
+          domain: media_player
+    source_player:
+      required: false
+      selector:
+        entity:
+          domain: media_player
+    wake_remote:
+      required: false
+      selector:
+        entity:
+          domain: remote
+    wake_mac:
+      required: false
+      example: "00:11:22:33:44:55"
       selector:
         text:

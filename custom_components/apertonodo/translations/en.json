@@ -59,11 +59,12 @@
     "step": {
       "init": {
         "title": "Apertonodo options",
-        "description": "Configure target players, audio quality, proxy URL, access control, and optional voice aliases for shared speakers.",
+        "description": "Configure target players, audio quality, auto-continue mode, proxy URL, access control, and optional voice aliases for shared speakers.",
         "data": {
           "default_player": "Default media player (for voice & services)",
           "wrapped_players": "Create queue-aware wrapper media players for",
           "quality_prefer": "Preferred audio quality",
+          "auto_continue": "Auto-continue after requested track",
           "proxy_base_url": "Override Home Assistant base URL for media proxy (optional)",
           "allowed_users": "Restrict account to specific Home Assistant users (empty = shared household)",
           "allow_automations": "Allow user-less automations when restricted to specific users",
@@ -91,6 +92,13 @@
         "lossless": "Prefer lossless",
         "opus": "Prefer Opus (compact)"
       }
+    },
+    "auto_continue": {
+      "options": {
+        "mix": "Auto-mix (artist + similar)",
+        "artist": "Same artist only",
+        "off": "Off"
+      }
     }
   },
   "entity": {
@@ -100,6 +108,226 @@
       },
       "active_queues": {
         "name": "Active queues"
+      }
+    }
+  },
+  "services": {
+    "play_search": {
+      "name": "Play search",
+      "description": "Search the Apertonodo catalog and start queue playback on a media player.",
+      "fields": {
+        "query": {
+          "name": "Query",
+          "description": "Track, artist, or keyword to search."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "shuffle": {
+          "name": "Shuffle",
+          "description": "Shuffle queued results."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "play_artist": {
+      "name": "Play artist",
+      "description": "Play top tracks by an artist from Apertonodo.",
+      "fields": {
+        "query": {
+          "name": "Artist name",
+          "description": "Name of the artist to play."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "shuffle": {
+          "name": "Shuffle",
+          "description": "Shuffle the artist's tracks."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "play_album": {
+      "name": "Play album",
+      "description": "Play an album by UUID or search query from Apertonodo.",
+      "fields": {
+        "album_id": {
+          "name": "Album UUID",
+          "description": "Optional album UUID."
+        },
+        "query": {
+          "name": "Album or artist query",
+          "description": "Optional album title or artist search query."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "shuffle": {
+          "name": "Shuffle",
+          "description": "Shuffle album tracks."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "play_playlist": {
+      "name": "Play playlist",
+      "description": "Play a user playlist or Favorites from Apertonodo.",
+      "fields": {
+        "playlist_id": {
+          "name": "Playlist UUID",
+          "description": "Optional playlist UUID."
+        },
+        "query": {
+          "name": "Playlist name",
+          "description": "Playlist name or 'Favorites'."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "shuffle": {
+          "name": "Shuffle",
+          "description": "Shuffle playlist tracks."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "play_podcast": {
+      "name": "Play podcast",
+      "description": "Resume the latest unfinished podcast episode or play a subscribed podcast.",
+      "fields": {
+        "query": {
+          "name": "Podcast or episode query",
+          "description": "Leave empty to continue the latest unfinished episode."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "play_audiobook": {
+      "name": "Play audiobook",
+      "description": "Resume the latest unfinished audiobook or play a shelved book from its saved chapter and position.",
+      "fields": {
+        "book_id": {
+          "name": "Book UUID",
+          "description": "Optional audiobook UUID."
+        },
+        "query": {
+          "name": "Book title or author",
+          "description": "Leave empty to continue the latest unfinished book on your shelf."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "next_track": {
+      "name": "Next track",
+      "description": "Advance to the next item in the active Apertonodo queue.",
+      "fields": {
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "previous_track": {
+      "name": "Previous track",
+      "description": "Go to the previous item (or restart current) in the active Apertonodo queue.",
+      "fields": {
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "shuffle_queue": {
+      "name": "Shuffle queue",
+      "description": "Enable or disable shuffle on the remaining Apertonodo queue.",
+      "fields": {
+        "shuffle": {
+          "name": "Shuffle",
+          "description": "Whether to shuffle the remaining queue."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "clear_queue": {
+      "name": "Clear queue",
+      "description": "Clear the active Apertonodo queue and release control of the target player.",
+      "fields": {
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "transfer_playback": {
+      "name": "Transfer playback",
+      "description": "Transfer the active Apertonodo queue, current track, and playback position to another media player.",
+      "fields": {
+        "target_player": {
+          "name": "Target media player",
+          "description": "Destination media_player entity to continue playback on."
+        },
+        "source_player": {
+          "name": "Source media player",
+          "description": "Optional source media_player entity (auto-detects the active Apertonodo player if omitted)."
+        },
+        "wake_remote": {
+          "name": "Wake remote entity",
+          "description": "Optional remote entity to turn on before transferring if the target player is off or unavailable."
+        },
+        "wake_mac": {
+          "name": "Wake-on-LAN MAC address",
+          "description": "Optional MAC address to send a Wake-on-LAN magic packet before transferring."
+        }
       }
     }
   }

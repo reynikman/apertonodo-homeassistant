@@ -284,7 +284,7 @@ def build_artwork_url_from_path(
         return None
     try:
         grant, ttl = store.issue_artwork_grant(entry.entry_id, runtime.runtime_id, kind, raw_id)
-    except (ValueError, RuntimeError):
+    except ValueError, RuntimeError:
         return None
     return build_signed_proxy_url(
         hass,
@@ -435,7 +435,7 @@ class ApertonodoStreamView(HomeAssistantView):
 
             await stream_resp.write_eof()
             return stream_resp
-        except (ConnectionResetError, aiohttp.ClientConnectionError, asyncio.CancelledError):
+        except ConnectionResetError, aiohttp.ClientConnectionError, asyncio.CancelledError:
             _LOGGER.debug("Stream client disconnected")
             raise
         except ApertonodoRedirectError:
@@ -499,7 +499,7 @@ class ApertonodoArtworkView(HomeAssistantView):
         except ApertonodoAuthError:
             runtime.schedule_auth_check()
             return web.Response(status=502)
-        except (ApertonodoRedirectError, ApertonodoUnavailableError, ApertonodoConnectionError):
+        except ApertonodoRedirectError, ApertonodoUnavailableError, ApertonodoConnectionError:
             return web.Response(status=502)
 
         headers = {

@@ -14,8 +14,10 @@ from homeassistant.helpers import llm as ha_llm
 from homeassistant.helpers.llm import LLM_API_ASSIST, LLMContext, ToolInput
 
 from custom_components.apertonodo.const import (
+    AUTO_CONTINUE_OFF,
     CONF_ALLOW_AUTOMATIONS,
     CONF_ALLOWED_USERS,
+    CONF_AUTO_CONTINUE,
     CONF_DEFAULT_ACCOUNT,
     CONF_DEFAULT_PLAYER,
     CONF_VOICE_ALIASES,
@@ -238,6 +240,7 @@ async def test_llm_speaker_aliases_collisions_restricted_indistinguishability_an
             CONF_DEFAULT_PLAYER: "media_player.demo_tv",
             CONF_ALLOW_AUTOMATIONS: True,
             CONF_DEFAULT_ACCOUNT: True,
+            CONF_AUTO_CONTINUE: AUTO_CONTINUE_OFF,
             CONF_VOICE_ALIASES: ["alex", "sharedclash", "titleclash", "alpha"],
         },
     )
@@ -437,6 +440,7 @@ async def test_target_player_permission_checked_before_queue_mutation_and_overla
             CONF_DEFAULT_PLAYER: "media_player.demo_tv",
             CONF_ALLOWED_USERS: [u_owner.id, u_restricted.id],
             CONF_DEFAULT_ACCOUNT: True,
+            CONF_AUTO_CONTINUE: AUTO_CONTINUE_OFF,
         },
     )
     e2 = await setup_apertonodo_entry(
@@ -540,7 +544,10 @@ async def test_async_play_items_refuses_takeover_when_active_queue_owner_entry_m
         username="alpha",
         user_id=USER_1_ID,
         token=VALID_BEARER_1,
-        options={CONF_DEFAULT_PLAYER: "media_player.demo_tv"},
+        options={
+            CONF_DEFAULT_PLAYER: "media_player.demo_tv",
+            CONF_AUTO_CONTINUE: AUTO_CONTINUE_OFF,
+        },
     )
     qm = entry.runtime_data.queue_manager
     await hass.services.async_call(

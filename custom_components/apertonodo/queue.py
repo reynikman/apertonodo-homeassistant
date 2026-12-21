@@ -6,9 +6,10 @@ import asyncio
 import contextlib
 import logging
 import random
+import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -30,17 +31,20 @@ from homeassistant.components.media_player import (
 from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
 from homeassistant.const import ATTR_ENTITY_ID, ATTR_SUPPORTED_FEATURES, EVENT_STATE_CHANGED
 from homeassistant.core import Context, Event, HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, Unauthorized
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .acl import ensure_entry_access
+from .acl import ensure_entry_access, is_user_allowed
 from .api import (
     ApertonodoAuthError,
     ApertonodoError,
 )
 from .const import (
     AUTO_ADVANCE_VERIFIED_PLATFORMS,
+    AUTO_CONTINUE_ARTIST,
+    AUTO_CONTINUE_MIX,
+    AUTO_CONTINUE_OFF,
     CONF_QUALITY_PREFER,
     MAX_CONSECUTIVE_SKIP,
     MIN_HISTORY_LISTEN_MS,
@@ -60,6 +64,20 @@ _LOGGER = logging.getLogger(__name__)
 
 # Natural end tolerance: playback must be within 5s or >= 95% of known track/chapter duration.
 _END_TOLERANCE_MS = 5_000
+_ESPHOME_UNKNOWN_DURATION_MIN_MS = 25_000
+_MIX_REPLENISH_THRESHOLD = 2
+_MIX_REPLENISH_TARGET = 15
+_MIX_CANDIDATE_CAP = 20
+_TRANSFER_MIN_SEEK_MS = 3_000
+_TRANSFER_WOL_DELAY_S = 1.5
+_TRANSFER_WAKE_POLL_INTERVAL_S = 0.5
+_TRANSFER_WAKE_MAX_POLLS = 32
+_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
+
+
+def _title_key(title: str | None, artist: str | None) -> str:
+    """Normalized deduplication key for a track title and artist."""
+    return f"{(title or '').strip().casefold()}|{(artist or '').strip().casefold()}"
 
 
 def _infer_mime(audio_info: dict[str, Any] | None, fallback: str = "audio/mpeg") -> str:
@@ -152,6 +170,11 @@ class PlayerQueue:
     prefetch_task: asyncio.Task[None] | None = None
     seek_task: asyncio.Task[None] | None = None
     progress_task: asyncio.Task[None] | None = None
+    mix_task: asyncio.Task[None] | None = None
+    auto_continue_mode: str = AUTO_CONTINUE_OFF
+    seed_artist: str | None = None
+    seen_track_ids: set[str] = field(default_factory=set)
+    seen_title_keys: set[str] = field(default_factory=set)
     progress_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     last_progress_ts: dict[str, datetime] = field(default_factory=dict)
     finalized_keys: set[str] = field(default_factory=set)
@@ -164,11 +187,11 @@ class PlayerQueue:
         return None
 
     def cancel_background_tasks(self, *, include_resolve: bool = True) -> None:
-        """Cancel all background prefetch/seek/progress (and optionally resolve) tasks."""
+        """Cancel all background prefetch/seek/progress/mix (and optionally resolve) tasks."""
         attrs = (
-            ("resolve_task", "prefetch_task", "seek_task", "progress_task")
+            ("resolve_task", "prefetch_task", "seek_task", "progress_task", "mix_task")
             if include_resolve
-            else ("prefetch_task", "seek_task", "progress_task")
+            else ("prefetch_task", "seek_task", "progress_task", "mix_task")
         )
         for attr in attrs:
             task: asyncio.Task[Any] | None = getattr(self, attr)
@@ -309,6 +332,12 @@ class QueueManager:
                 permission=POLICY_CONTROL,
             )
 
+    def _is_esphome_player(self, target_entity_id: str) -> bool:
+        """Return True if target_entity_id is provided by the ESPHome integration."""
+        ent_reg = er.async_get(self._hass)
+        reg_entry = ent_reg.async_get(target_entity_id)
+        return bool(reg_entry is not None and reg_entry.platform == "esphome")
+
     def _auto_advance_allowed(self, target_entity_id: str) -> bool:
         """Allow automatic track advance ONLY on verified platforms (no arbitrary bypass)."""
         ent_reg = er.async_get(self._hass)
@@ -321,6 +350,12 @@ class QueueManager:
         if queue.current_grant_id and queue.current_grant_id in content_id:
             return True
         return bool(queue.current_external_url and content_id == queue.current_external_url)
+
+    def _is_owned_state_content(self, queue: PlayerQueue, content_id: Any) -> bool:
+        """Confirm player state belongs to our active queue (ESPHome does not expose media_content_id)."""
+        if self._matches_owned_content(queue, content_id):
+            return True
+        return content_id is None and self._is_esphome_player(queue.target_entity_id)
 
     def _estimate_position_ms(self, queue: PlayerQueue, state: State | None) -> int:
         if state is not None:
@@ -356,13 +391,19 @@ class QueueManager:
             if isinstance(raw_dur, (int, float)) and raw_dur > 0:
                 eff_duration_ms = int(raw_dur * 1000)
         if eff_duration_ms <= 0:
-            return False
+            # ESPHome players may omit media_duration; allow natural advance on tracks after >= 25s.
+            return bool(
+                item.kind == "track"
+                and self._is_esphome_player(queue.target_entity_id)
+                and queue.current_listened_ms() >= _ESPHOME_UNKNOWN_DURATION_MIN_MS
+            )
 
         tol_ms = min(_END_TOLERANCE_MS, int(eff_duration_ms * 0.1))
         pos_ms = self._estimate_position_ms(queue, state)
         if pos_ms > 0 and (pos_ms >= eff_duration_ms - tol_ms or pos_ms >= int(eff_duration_ms * 0.95)):
             return True
-        if state is None or state.attributes.get(ATTR_MEDIA_POSITION) is None:
+        # DLNA DMR and ESPHome often report media_position as None or 0 on IDLE; fall back to wall-clock elapsed time.
+        if state is None or state.attributes.get(ATTR_MEDIA_POSITION) in (None, 0):
             elapsed = item.resume_position_ms + queue.current_listened_ms()
             if elapsed > 0 and elapsed >= eff_duration_ms - tol_ms:
                 return True
@@ -427,7 +468,12 @@ class QueueManager:
         *,
         start_index: int = 0,
         shuffle: bool = False,
+        preserve_order: bool = False,
         context: Context | None = None,
+        auto_continue_mode: str = AUTO_CONTINUE_OFF,
+        seed_artist: str | None = None,
+        seen_track_ids: set[str] | None = None,
+        seen_title_keys: set[str] | None = None,
     ) -> QueueItem:
         """Replace device queue with items and start playback with lock-free network resolve."""
         if not items:
@@ -449,17 +495,17 @@ class QueueManager:
                 and not self._assert_queue_access_locked(queue, context)
             ):
                 raise Unauthorized(
-                        context=context,
-                        entity_id=target_entity_id,
-                        permission="apertonodo_account_access",
-                    )
+                    context=context,
+                    entity_id=target_entity_id,
+                    permission="apertonodo_account_access",
+                )
             prev_final = self._snapshot_finalize_locked(queue, natural_end=False)
             queue.cancel_background_tasks(include_resolve=True)
             queue.generation += 1
             expected_gen = queue.generation
 
             ordered = list(items)
-            if shuffle and len(ordered) > 1:
+            if shuffle and not preserve_order and len(ordered) > 1:
                 random.shuffle(ordered)
                 start_index = 0
 
@@ -468,6 +514,16 @@ class QueueManager:
             queue.items = ordered
             queue.index = max(0, min(start_index, len(ordered) - 1))
             queue.shuffle = shuffle
+            queue.auto_continue_mode = auto_continue_mode
+            queue.seed_artist = seed_artist or (ordered[0].artist if ordered else None)
+            queue.seen_track_ids = (
+                set(seen_track_ids) if seen_track_ids is not None else {it.track_id for it in ordered if it.track_id}
+            )
+            queue.seen_title_keys = (
+                set(seen_title_keys)
+                if seen_title_keys is not None
+                else {_title_key(it.title, it.artist) for it in ordered}
+            )
             queue.active = True
             queue.context = context
             queue.finalized_keys.clear()
@@ -566,6 +622,143 @@ class QueueManager:
                 queue.items = queue.items[: queue.index + 1] + tail
             async_dispatcher_send(self._hass, SIGNAL_QUEUE_UPDATED, queue.target_entity_id)
 
+    async def async_transfer_queue(
+        self,
+        target_entity_id: str,
+        *,
+        source_entity_id: str | None = None,
+        wake_remote: str | None = None,
+        wake_mac: str | None = None,
+        context: Context | None = None,
+    ) -> QueueItem:
+        """Transfer active Apertonodo queue and position from source player to target player."""
+        await self._async_ensure_target_control_permission(target_entity_id, context)
+        if wake_remote:
+            await self._async_ensure_target_control_permission(wake_remote, context)
+
+        clean_mac: str | None = None
+        if wake_mac is not None and str(wake_mac).strip():
+            clean_mac = str(wake_mac).strip()
+            if not _MAC_RE.match(clean_mac):
+                raise HomeAssistantError("Invalid wake_mac address format")
+
+        target_key = self._owner_key_for_entity(target_entity_id)
+        src_q: PlayerQueue | None = None
+        if source_entity_id:
+            cand = self.get_queue(source_entity_id)
+            if cand is None or not cand.active or not cand.items:
+                raise HomeAssistantError(f"No active Apertonodo playback on '{source_entity_id}'")
+            if cand.owner_key == target_key:
+                raise HomeAssistantError("Source and target players belong to the same device")
+            src_q = cand
+        else:
+            user_id = context.user_id if context is not None else None
+            for q in self._queues.values():
+                if not q.active or not q.items or q.owner_key == target_key or not q.entry_id:
+                    continue
+                owner_entry = self._hass.config_entries.async_get_entry(q.entry_id)
+                if owner_entry is not None and is_user_allowed(owner_entry, user_id):
+                    src_q = q
+                    break
+        if src_q is None:
+            raise HomeAssistantError("No active Apertonodo playback found on another player")
+
+        async with src_q.lock:
+            if not src_q.active or not src_q.items or not src_q.entry_id:
+                raise HomeAssistantError("No active Apertonodo playback found")
+            self._assert_queue_access_locked(src_q, context)
+            entry_id = src_q.entry_id
+            items = [replace(it) for it in src_q.items]
+            idx = src_q.index
+            shuffle = src_q.shuffle
+            ac_mode = src_q.auto_continue_mode
+            seed_art = src_q.seed_artist
+            seen_ids = set(src_q.seen_track_ids)
+            seen_keys = set(src_q.seen_title_keys)
+            old_target = src_q.target_entity_id
+            src_gen = src_q.generation
+            src_state = self._hass.states.get(old_target)
+            est_ms = self._estimate_position_ms(src_q, src_state)
+            cur_item = src_q.current_item
+            wall_ms = (cur_item.resume_position_ms if cur_item else 0) + src_q.current_listened_ms()
+            pos_ms = est_ms if est_ms > 0 else wall_ms
+
+        await self._async_ensure_target_control_permission(old_target, context)
+
+        # Wake target device via Wake-on-LAN and/or remote entity if currently off/unavailable.
+        if clean_mac or wake_remote:
+            st = self._hass.states.get(target_entity_id)
+            if st is None or st.state in (MediaPlayerState.OFF, "unavailable", "unknown"):
+                if clean_mac:
+                    try:
+                        await self._hass.services.async_call(
+                            "wake_on_lan",
+                            "send_magic_packet",
+                            {"mac": clean_mac},
+                            blocking=False,
+                            context=context,
+                        )
+                    except (HomeAssistantError, ServiceNotFound) as err:
+                        _LOGGER.debug("Wake-on-LAN call skipped for %s: %s", target_entity_id, type(err).__name__)
+                    await asyncio.sleep(_TRANSFER_WOL_DELAY_S)
+                if wake_remote:
+                    try:
+                        await self._hass.services.async_call(
+                            "remote",
+                            "turn_on",
+                            {ATTR_ENTITY_ID: wake_remote},
+                            blocking=True,
+                            context=context,
+                        )
+                    except (HomeAssistantError, ServiceNotFound) as err:
+                        _LOGGER.debug("Remote wake call skipped for %s: %s", wake_remote, type(err).__name__)
+                for _ in range(_TRANSFER_WAKE_MAX_POLLS):
+                    st2 = self._hass.states.get(target_entity_id)
+                    if st2 is not None and st2.state not in (MediaPlayerState.OFF, "unavailable", "unknown"):
+                        break
+                    await asyncio.sleep(_TRANSFER_WAKE_POLL_INTERVAL_S)
+
+        st_target = self._hass.states.get(target_entity_id)
+        if st_target is None or st_target.state in ("unavailable", "unknown"):
+            raise HomeAssistantError(f"Target media player '{target_entity_id}' is unavailable")
+
+        if 0 <= idx < len(items) and pos_ms > _TRANSFER_MIN_SEEK_MS:
+            items[idx].resume_position_ms = pos_ms
+
+        # Start playback on target player FIRST; only stop source player after transfer succeeds.
+        item = await self.async_play_items(
+            entry_id=entry_id,
+            target_entity_id=target_entity_id,
+            items=items,
+            start_index=idx,
+            shuffle=shuffle,
+            preserve_order=True,
+            context=context,
+            auto_continue_mode=ac_mode,
+            seed_artist=seed_art,
+            seen_track_ids=seen_ids,
+            seen_title_keys=seen_keys,
+        )
+
+        should_stop_old = False
+        async with src_q.lock:
+            should_stop_old = src_q.active and src_q.generation == src_gen and src_q.entry_id == entry_id
+
+        if should_stop_old:
+            await self.async_clear(old_target, context=context, only_entry_id=entry_id)
+            try:
+                await self._hass.services.async_call(
+                    MEDIA_PLAYER_DOMAIN,
+                    "media_stop",
+                    {ATTR_ENTITY_ID: old_target},
+                    blocking=False,
+                    context=context,
+                )
+            except (HomeAssistantError, ServiceNotFound) as err:
+                _LOGGER.debug("Failed to stop source player %s after transfer: %s", old_target, type(err).__name__)
+
+        return item
+
     async def async_clear(
         self,
         target_entity_id: str,
@@ -635,6 +828,10 @@ class QueueManager:
         queue.accumulated_play_ms = 0
         queue.seen_playing = False
         queue.playing_event.clear()
+        queue.auto_continue_mode = AUTO_CONTINUE_OFF
+        queue.seed_artist = None
+        queue.seen_track_ids.clear()
+        queue.seen_title_keys.clear()
         async_dispatcher_send(self._hass, SIGNAL_QUEUE_UPDATED, queue.target_entity_id)
 
     async def _run_start_from_index(
@@ -737,13 +934,19 @@ class QueueManager:
                     if artwork_url:
                         metadata["images"] = [{"url": artwork_url}]
 
+                    extra_data: dict[str, Any] = (
+                        {"metadata": metadata, "thumb": artwork_url} if artwork_url else {"metadata": metadata}
+                    )
+                    # Bypass HA ESPHome ffmpeg_proxy live transcoding so ESPHome media players
+                    # stream directly without start-of-track audio artifacts.
+                    if self._is_esphome_player(target_entity_id):
+                        extra_data["bypass_proxy"] = True
+
                     service_data: dict[str, Any] = {
                         ATTR_ENTITY_ID: target_entity_id,
                         ATTR_MEDIA_CONTENT_ID: media_url,
                         ATTR_MEDIA_CONTENT_TYPE: content_type,
-                        ATTR_MEDIA_EXTRA: {"metadata": metadata, "thumb": artwork_url}
-                        if artwork_url
-                        else {"metadata": metadata},
+                        ATTR_MEDIA_EXTRA: extra_data,
                     }
 
                 # Call play_media outside lock; re-verify generation immediately after.
@@ -770,6 +973,17 @@ class QueueManager:
                         queue.seek_task = self._hass.async_create_background_task(
                             self._async_seek_when_playing(queue, expected_gen, item.resume_position_ms / 1000.0),
                             name=f"apertonodo_seek_{queue.owner_key}",
+                        )
+
+                    if (
+                        queue.auto_continue_mode in (AUTO_CONTINUE_MIX, AUTO_CONTINUE_ARTIST)
+                        and queue.seed_artist
+                        and (len(queue.items) - queue.index) <= _MIX_REPLENISH_THRESHOLD
+                        and (queue.mix_task is None or queue.mix_task.done())
+                    ):
+                        queue.mix_task = self._hass.async_create_background_task(
+                            self._async_replenish_mix(queue, expected_gen),
+                            name=f"apertonodo_mix_{queue.owner_key}",
                         )
 
                     if queue.index + 1 < len(queue.items):
@@ -870,6 +1084,139 @@ class QueueManager:
         url = build_signed_proxy_url(self._hass, entry, f"{PROXY_STREAM_PATH_PREFIX}{grant.grant_id}", ttl)
         return url, mime, grant.grant_id, None
 
+    async def _async_replenish_mix(self, queue: PlayerQueue, expected_gen: int) -> None:
+        """Background auto-continuation: append artist top tracks and similar artists' tracks."""
+        async with queue.lock:
+            if queue.generation != expected_gen or not queue.active:
+                return
+            entry_id = queue.entry_id
+            mode = queue.auto_continue_mode
+            seed = queue.seed_artist
+            seen_ids = set(queue.seen_track_ids)
+            seen_keys = set(queue.seen_title_keys)
+        if not seed or mode not in (AUTO_CONTINUE_MIX, AUTO_CONTINUE_ARTIST):
+            return
+
+        resolved = self._get_runtime(entry_id)
+        if resolved is None:
+            return
+        entry, runtime = resolved
+        if runtime.unloading:
+            return
+
+        artist_tracks: list[tuple[dict[str, Any], str]] = []
+        similar_tracks: list[tuple[dict[str, Any], str]] = []
+        try:
+            art_data = await runtime.client.artist(name=seed)
+            if isinstance(art_data, dict):
+                artist_tracks.extend((t, seed) for t in (art_data.get("top_tracks") or []) if isinstance(t, dict))
+                if mode == AUTO_CONTINUE_MIX:
+                    sims = [
+                        str(s.get("name") or "").strip()
+                        for s in (art_data.get("similar") or [])
+                        if isinstance(s, dict) and str(s.get("name") or "").strip()
+                    ]
+                    random.shuffle(sims)
+                    for sim_name in sims[:3]:
+                        try:
+                            s_songs = await runtime.client.artist_songs(name=sim_name, limit=8)
+                        except ApertonodoError as err:
+                            _LOGGER.debug("Auto-mix skipped similar artist '%s': %s", sim_name, type(err).__name__)
+                            continue
+                        similar_tracks.extend((s, sim_name) for s in s_songs if isinstance(s, dict))
+            has_unseen_artist = any(
+                str(t.get("id") or "").strip() not in seen_ids
+                and _title_key(str(t.get("title") or ""), str(t.get("artist") or t.get("artist_name") or seed))
+                not in seen_keys
+                for t, _ in artist_tracks
+            )
+            if not has_unseen_artist:
+                fallback_songs = await runtime.client.artist_songs(name=seed, limit=20)
+                artist_tracks.extend((t, seed) for t in fallback_songs if isinstance(t, dict))
+        except asyncio.CancelledError:
+            raise
+        except ApertonodoError as err:
+            _LOGGER.debug("Auto-mix replenish failed for '%s': %s", seed, type(err).__name__)
+            return
+
+        random.shuffle(artist_tracks)
+        random.shuffle(similar_tracks)
+
+        merged: list[tuple[dict[str, Any], str]] = []
+        if mode == AUTO_CONTINUE_MIX and similar_tracks:
+            ai = 0
+            si = 0
+            while len(merged) < _MIX_CANDIDATE_CAP and (ai < len(artist_tracks) or si < len(similar_tracks)):
+                for _ in range(2):
+                    if ai < len(artist_tracks) and len(merged) < _MIX_CANDIDATE_CAP:
+                        merged.append(artist_tracks[ai])
+                        ai += 1
+                for _ in range(2):
+                    if si < len(similar_tracks) and len(merged) < _MIX_CANDIDATE_CAP:
+                        merged.append(similar_tracks[si])
+                        si += 1
+        else:
+            merged = artist_tracks[:_MIX_CANDIDATE_CAP]
+
+        candidates: list[QueueItem] = []
+        for track, fallback_artist in merged:
+            tid = str(track.get("id") or "").strip()
+            title = str(track.get("title") or "").strip()
+            artist = str(track.get("artist") or track.get("artist_name") or fallback_artist).strip()
+            tkey = _title_key(title, artist)
+            if not tid or not title or tid in seen_ids or tkey in seen_keys:
+                continue
+            seen_ids.add(tid)
+            seen_keys.add(tkey)
+            candidates.append(
+                QueueItem(
+                    kind="track",
+                    title=title,
+                    artist=artist,
+                    album=str(track.get("album") or track.get("album_title") or ""),
+                    duration_ms=int(track.get("duration_ms") or 0),
+                    artwork_path=str(track.get("artwork_url") or "") or None,
+                    track_id=tid,
+                )
+            )
+            if len(candidates) >= _MIX_REPLENISH_TARGET:
+                break
+
+        if not candidates:
+            return
+
+        added = 0
+        async with queue.lock:
+            if queue.generation != expected_gen or not queue.active or queue.entry_id != entry_id or runtime.unloading:
+                return
+            for item in candidates:
+                tkey = _title_key(item.title, item.artist)
+                if (item.track_id and item.track_id in queue.seen_track_ids) or tkey in queue.seen_title_keys:
+                    continue
+                if item.track_id:
+                    queue.seen_track_ids.add(item.track_id)
+                queue.seen_title_keys.add(tkey)
+                queue.items.append(item)
+                added += 1
+            if not added:
+                return
+            if queue.index + 1 < len(queue.items):
+                nxt = queue.items[queue.index + 1]
+                if (
+                    nxt.kind == "track"
+                    and nxt.track_id
+                    and not nxt.prepared_token
+                    and (queue.prefetch_task is None or queue.prefetch_task.done())
+                ):
+                    prefer_raw = entry.options.get(CONF_QUALITY_PREFER, QUALITY_AUTO)
+                    prefer = prefer_raw if prefer_raw in ("lossless", "opus") else None
+                    queue.prefetch_task = self._hass.async_create_background_task(
+                        self._async_prefetch_next(queue, expected_gen, nxt, prefer),
+                        name=f"apertonodo_prefetch_{queue.owner_key}",
+                    )
+            async_dispatcher_send(self._hass, SIGNAL_QUEUE_UPDATED, queue.target_entity_id)
+        _LOGGER.debug("Apertonodo auto-%s queued %d continuation track(s)", mode, added)
+
     async def _async_prefetch_next(
         self,
         queue: PlayerQueue,
@@ -912,7 +1259,7 @@ class QueueManager:
                 if state is None or state.state != MediaPlayerState.PLAYING:
                     return
                 # Verify media_content_id still matches OUR owned item before seeking!
-                if not self._matches_owned_content(queue, state.attributes.get(ATTR_MEDIA_CONTENT_ID)):
+                if not self._is_owned_state_content(queue, state.attributes.get(ATTR_MEDIA_CONTENT_ID)):
                     return
                 features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES) or 0)
                 if not (features & MediaPlayerEntityFeature.SEEK):
@@ -927,7 +1274,7 @@ class QueueManager:
                 blocking=True,
                 context=context,
             )
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError, asyncio.CancelledError:
             return
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Best-effort seek failed")
@@ -1146,8 +1493,8 @@ class QueueManager:
                 prev_final = self._snapshot_finalize_locked(queue, natural_end=False)
                 self._release_locked(queue)
             elif new_val == MediaPlayerState.PLAYING:
-                # 3. Require explicit media_content_id match to confirm ownership!
-                if self._matches_owned_content(queue, content_id):
+                # 3. Confirm ownership (ESPHome players do not expose media_content_id in state).
+                if self._is_owned_state_content(queue, content_id):
                     queue.seen_playing = True
                     queue.playing_event.set()
                     if queue.play_started_mono is None:
@@ -1171,7 +1518,7 @@ class QueueManager:
                 async_dispatcher_send(self._hass, SIGNAL_QUEUE_UPDATED, queue.target_entity_id)
             elif new_val == MediaPlayerState.IDLE and old_val == MediaPlayerState.PLAYING:
                 # 5. PLAYING -> IDLE: reject ambiguous IDLE (missing/foreign ID or premature Stop).
-                id_matches = self._matches_owned_content(queue, content_id)
+                id_matches = self._is_owned_state_content(queue, content_id)
                 item = queue.current_item
                 can_auto = self._auto_advance_allowed(queue.target_entity_id)
                 is_natural = bool(

@@ -109,6 +109,11 @@ class MockApertonodoServer:
         self.fail_track_ids: set[str] = {TRACK_BAD_ID}
         self.expired_stream_tokens: set[str] = set()
         self.artwork_mode: str = "valid"  # "valid" | "oversize" | "bad_type" | "redirect"
+        self.custom_artist_responses: dict[str, dict[str, Any]] = {}
+        self.custom_artist_songs: dict[str, list[dict[str, Any]]] = {}
+        self.custom_search_tracks: list[dict[str, Any]] | None = None
+        self.artist_calls: list[str] = []
+        self.artist_songs_calls: list[str] = []
 
         # Recorded calls
         self.requests: list[tuple[str, str]] = []
@@ -223,6 +228,8 @@ class MockApertonodoServer:
         q = request.query.get("q", "").lower()
         if "nothing" in q:
             return web.json_response({"artists": [], "tracks": []})
+        if self.custom_search_tracks is not None:
+            return web.json_response({"artists": [], "tracks": self.custom_search_tracks})
         return web.json_response(
             {
                 "artists": [{"name": "Slipknot", "photo": f"/v1/photos/{ARTIST_1_ID}"}],
@@ -260,6 +267,10 @@ class MockApertonodoServer:
     async def _artist(self, request: web.Request) -> web.Response:
         if self._check_auth(request) is None:
             return web.json_response({"status": "unauthorized"}, status=401)
+        name = request.query.get("name", "")
+        self.artist_calls.append(name)
+        if name in self.custom_artist_responses:
+            return web.json_response(self.custom_artist_responses[name])
         return web.json_response(
             {
                 "artist": {"id": ARTIST_1_ID, "name": "Кино", "photo": f"/v1/photos/{ARTIST_1_ID}"},
@@ -285,6 +296,10 @@ class MockApertonodoServer:
     async def _artist_songs(self, request: web.Request) -> web.Response:
         if self._check_auth(request) is None:
             return web.json_response({"status": "unauthorized"}, status=401)
+        name = request.query.get("name", "")
+        self.artist_songs_calls.append(name)
+        if name in self.custom_artist_songs:
+            return web.json_response({"tracks": self.custom_artist_songs[name]})
         return web.json_response(
             {
                 "tracks": [
@@ -435,7 +450,7 @@ class MockApertonodoServer:
                     await resp.write(body[offset : offset + 1024])
                     await asyncio.sleep(self.slow_stream_delay)
                 await resp.write_eof()
-            except (ConnectionResetError, asyncio.CancelledError):
+            except ConnectionResetError, asyncio.CancelledError:
                 self.slow_stream_cancelled.set()
                 raise
             return resp

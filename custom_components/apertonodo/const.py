@@ -31,6 +31,7 @@ CONF_ALLOWED_USERS: Final = "allowed_users"
 CONF_ALLOW_AUTOMATIONS: Final = "allow_automations"
 CONF_DEFAULT_ACCOUNT: Final = "default_account"
 CONF_VOICE_ALIASES: Final = "voice_aliases"
+CONF_AUTO_CONTINUE: Final = "auto_continue"
 
 MAX_VOICE_ALIASES: Final = 20
 MAX_VOICE_ALIAS_LEN: Final = 40
@@ -40,6 +41,11 @@ QUALITY_AUTO: Final = "auto"
 QUALITY_LOSSLESS: Final = "lossless"
 QUALITY_OPUS: Final = "opus"
 QUALITY_CHOICES: Final = (QUALITY_AUTO, QUALITY_LOSSLESS, QUALITY_OPUS)
+
+AUTO_CONTINUE_MIX: Final = "mix"
+AUTO_CONTINUE_ARTIST: Final = "artist"
+AUTO_CONTINUE_OFF: Final = "off"
+AUTO_CONTINUE_CHOICES: Final = (AUTO_CONTINUE_MIX, AUTO_CONTINUE_ARTIST, AUTO_CONTINUE_OFF)
 
 # Apertonodo API headers
 API_KEY_HEADER: Final = "x-apertonodo-key"
@@ -79,7 +85,7 @@ MIN_HISTORY_LISTEN_MS: Final = 30_000
 MIN_PODCAST_DONE_DURATION_MS: Final = 15_000
 PROGRESS_SAVE_INTERVAL_S: Final = 30.0
 SEEK_WAIT_TIMEOUT_S: Final = 15.0
-AUTO_ADVANCE_VERIFIED_PLATFORMS: Final = frozenset({"cast"})
+AUTO_ADVANCE_VERIFIED_PLATFORMS: Final = frozenset({"cast", "esphome", "dlna_dmr"})
 
 # Coordinator polling
 COORDINATOR_UPDATE_INTERVAL_S: Final = 300
@@ -95,6 +101,7 @@ SERVICE_NEXT_TRACK: Final = "next_track"
 SERVICE_PREVIOUS_TRACK: Final = "previous_track"
 SERVICE_SHUFFLE_QUEUE: Final = "shuffle_queue"
 SERVICE_CLEAR_QUEUE: Final = "clear_queue"
+SERVICE_TRANSFER_PLAYBACK: Final = "transfer_playback"
 
 # Intents
 INTENT_PLAY_MUSIC: Final = "ApertonodoPlayMusic"

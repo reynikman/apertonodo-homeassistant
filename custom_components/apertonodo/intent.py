@@ -53,9 +53,7 @@ def _resolve_player_by_name_or_area(
     if name and name.startswith(f"{MEDIA_PLAYER_DOMAIN}."):
         if hass.states.get(name) is not None:
             return name
-        raise HomeAssistantError(
-            f"Плеер '{name}' не найден" if _is_ru(lang) else f"Media player '{name}' not found"
-        )
+        raise HomeAssistantError(f"Плеер '{name}' не найден" if _is_ru(lang) else f"Media player '{name}' not found")
 
     candidates: list[tuple[str, str]] = []
     area_id_filter: str | None = None
@@ -66,9 +64,7 @@ def _resolve_player_by_name_or_area(
                 area_id_filter = a.id
                 break
         if area_id_filter is None:
-            raise HomeAssistantError(
-                f"Комната '{area}' не найдена" if _is_ru(lang) else f"Area '{area}' not found"
-            )
+            raise HomeAssistantError(f"Комната '{area}' не найдена" if _is_ru(lang) else f"Area '{area}' not found")
 
     name_low = (name or "").strip().lower()
     for state in hass.states.async_all(MEDIA_PLAYER_DOMAIN):
@@ -92,9 +88,7 @@ def _resolve_player_by_name_or_area(
         candidates.append((state.entity_id, state.name))
 
     if not candidates:
-        raise HomeAssistantError(
-            "Подходящий плеер не найден" if _is_ru(lang) else "No matching media player found"
-        )
+        raise HomeAssistantError("Подходящий плеер не найден" if _is_ru(lang) else "No matching media player found")
     if len(candidates) > 1:
         # Check exact name match before declaring ambiguity
         if name_low:
@@ -124,8 +118,7 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
 
     intent_type = INTENT_PLAY_MUSIC
     description = (
-        "Play music from Apertonodo by search query, artist, album, or playlist "
-        "on a Home Assistant media player."
+        "Play music from Apertonodo by search query, artist, album, or playlist on a Home Assistant media player."
     )
     slot_schema = {
         vol.Required("query"): str,
@@ -145,9 +138,7 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
         lang = intent_obj.language
 
         try:
-            target = _resolve_player_by_name_or_area(
-                intent_obj.hass, name=target_name, area=area_name, lang=lang
-            )
+            target = _resolve_player_by_name_or_area(intent_obj.hass, name=target_name, area=area_name, lang=lang)
             if kind == "artist":
                 item = await async_play_artist_query(
                     intent_obj.hass,
@@ -200,8 +191,7 @@ class ApertonodoPlayPodcastIntent(_BaseApertonodoIntentHandler):
 
     intent_type = INTENT_PLAY_PODCAST
     description = (
-        "Play or resume a podcast episode from Apertonodo. Leave query empty to continue "
-        "the latest unfinished episode."
+        "Play or resume a podcast episode from Apertonodo. Leave query empty to continue the latest unfinished episode."
     )
     slot_schema = {
         vol.Optional("query"): str,
@@ -217,9 +207,7 @@ class ApertonodoPlayPodcastIntent(_BaseApertonodoIntentHandler):
         lang = intent_obj.language
 
         try:
-            target = _resolve_player_by_name_or_area(
-                intent_obj.hass, name=target_name, area=area_name, lang=lang
-            )
+            target = _resolve_player_by_name_or_area(intent_obj.hass, name=target_name, area=area_name, lang=lang)
             item = await async_play_podcast_action(
                 intent_obj.hass,
                 query=query,
@@ -244,9 +232,7 @@ class ApertonodoPlayAudiobookIntent(_BaseApertonodoIntentHandler):
     """Resume or start an audiobook from Apertonodo."""
 
     intent_type = INTENT_PLAY_AUDIOBOOK
-    description = (
-        "Play or resume an audiobook from Apertonodo from its saved chapter and position."
-    )
+    description = "Play or resume an audiobook from Apertonodo from its saved chapter and position."
     slot_schema = {
         vol.Optional("query"): str,
         vol.Optional("target_player"): str,
@@ -261,9 +247,7 @@ class ApertonodoPlayAudiobookIntent(_BaseApertonodoIntentHandler):
         lang = intent_obj.language
 
         try:
-            target = _resolve_player_by_name_or_area(
-                intent_obj.hass, name=target_name, area=area_name, lang=lang
-            )
+            target = _resolve_player_by_name_or_area(intent_obj.hass, name=target_name, area=area_name, lang=lang)
             item = await async_play_audiobook_action(
                 intent_obj.hass,
                 query=query,
@@ -280,11 +264,7 @@ class ApertonodoPlayAudiobookIntent(_BaseApertonodoIntentHandler):
         except HomeAssistantError as err:
             return self._reply(intent_obj, str(err))
 
-        speech = (
-            f"Продолжаю аудиокнигу: {item.title}."
-            if _is_ru(lang)
-            else f"Playing audiobook: {item.title}."
-        )
+        speech = f"Продолжаю аудиокнигу: {item.title}." if _is_ru(lang) else f"Playing audiobook: {item.title}."
         return self._reply(intent_obj, speech)
 
 

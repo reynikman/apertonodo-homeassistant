@@ -1,6 +1,6 @@
 [project]
 name = "apertonodo-homeassistant"
-version = "0.1.0"
+version = "0.2.0"
 description = "Native Home Assistant custom integration for Apertonodo music, podcasts, and audiobooks server"
 readme = "README.md"
 license = { text = "MIT" }

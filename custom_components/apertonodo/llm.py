@@ -195,10 +195,7 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
 
     name = "apertonodo__play_music"
     title = "Play music in Apertonodo"
-    description = (
-        "Search and play a song, artist, album, or playlist in Apertonodo "
-        "from the active accessible account."
-    )
+    description = "Search and play a song, artist, album, or playlist in Apertonodo from the active accessible account."
     annotations = ToolAnnotations(
         read_only=False,
         destructive=False,
@@ -558,23 +555,15 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
                 )
             ctx = llm_context.context
             if action == "next":
-                item = await runtime.queue_manager.async_next(
-                    target, context=ctx, only_entry_id=entry.entry_id
-                )
+                item = await runtime.queue_manager.async_next(target, context=ctx, only_entry_id=entry.entry_id)
                 return ToolResult(data={"status": "next", "track": item.title if item else None})
             if action == "previous":
-                item = await runtime.queue_manager.async_previous(
-                    target, context=ctx, only_entry_id=entry.entry_id
-                )
+                item = await runtime.queue_manager.async_previous(target, context=ctx, only_entry_id=entry.entry_id)
                 return ToolResult(data={"status": "previous", "track": item.title if item else None})
             if action == "shuffle":
-                await runtime.queue_manager.async_set_shuffle(
-                    target, True, context=ctx, only_entry_id=entry.entry_id
-                )
+                await runtime.queue_manager.async_set_shuffle(target, True, context=ctx, only_entry_id=entry.entry_id)
                 return ToolResult(data={"status": "shuffled"})
-            await runtime.queue_manager.async_clear(
-                target, context=ctx, only_entry_id=entry.entry_id
-            )
+            await runtime.queue_manager.async_clear(target, context=ctx, only_entry_id=entry.entry_id)
             return ToolResult(data={"status": "cleared"})
         except Unauthorized:
             return ToolResult(data={"status": "denied", "message": _msg(lang, "denied")}, error=True)
@@ -623,9 +612,7 @@ def _build_static_prompt(language: str | None, *, allow_account_select: bool) ->
 
 
 @callback
-def async_get_tools(
-    hass: HomeAssistant, llm_context: LLMContext, api_id: str
-) -> LLMTools | None:
+def async_get_tools(hass: HomeAssistant, llm_context: LLMContext, api_id: str) -> LLMTools | None:
     """Expose Apertonodo music/podcast/audiobook tools inside HA AssistAPI."""
     if api_id != LLM_API_ASSIST:
         return None
