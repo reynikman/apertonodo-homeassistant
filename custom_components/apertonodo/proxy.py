@@ -75,6 +75,9 @@ class ProxyGrant:
     expires_at: float  # time.monotonic() deadline
     mime_hint: str = "audio/mpeg"
     revoked: bool = False
+    failed_reason: str | None = None
+    bytes_sent: int = 0
+    eof_mono: float | None = None
 
 
 class ProxyGrantStore:
@@ -203,6 +206,26 @@ class ProxyGrantStore:
         if grant.kind not in expected_kinds:
             return None
         return grant
+
+    def mark_stream_failed(self, grant_id: str, reason: str) -> None:
+        """Record a streaming failure for grant_id so QueueManager can auto-skip broken tracks."""
+        grant = self._grants.get(grant_id)
+        if grant is not None and grant.kind == "stream":
+            grant.failed_reason = reason
+
+    def get_stream_failure(self, grant_id: str | None) -> str | None:
+        """Return recorded failure reason for a stream grant, if any."""
+        if not grant_id:
+            return None
+        grant = self._grants.get(grant_id)
+        return grant.failed_reason if grant is not None else None
+
+    def get_stream_eof_mono(self, grant_id: str | None) -> float | None:
+        """Return monotonic timestamp when the stream proxy reached EOF for grant_id."""
+        if not grant_id:
+            return None
+        grant = self._grants.get(grant_id)
+        return grant.eof_mono if grant is not None else None
 
     def revoke_grant(self, grant_id: str) -> None:
         """Revoke a single grant immediately."""
@@ -381,6 +404,7 @@ class ApertonodoStreamView(HomeAssistantView):
             return web.Response(status=503, headers={"Retry-After": "5"})
 
         upstream_resp: aiohttp.ClientResponse | None = None
+        prepared = False
         try:
             # Re-verify grant, runtime identity, and unload status AFTER waiting on semaphore!
             fresh_grant = self._store.get_valid(grant_id, expected_kinds=frozenset({"stream"}))
@@ -400,8 +424,10 @@ class ApertonodoStreamView(HomeAssistantView):
 
             if upstream_resp.status == 401:
                 runtime.schedule_auth_check()
+                self._store.mark_stream_failed(grant_id, "upstream_401")
                 return web.Response(status=502)
             if upstream_resp.status == 404:
+                self._store.mark_stream_failed(grant_id, "upstream_404")
                 return web.Response(status=404)
             if upstream_resp.status == 416:
                 headers = {}
@@ -409,6 +435,7 @@ class ApertonodoStreamView(HomeAssistantView):
                     headers["Content-Range"] = cr
                 return web.Response(status=416, headers=headers)
             if upstream_resp.status not in (200, 206):
+                self._store.mark_stream_failed(grant_id, f"upstream_{upstream_resp.status}")
                 return web.Response(status=502)
 
             out_headers: dict[str, str] = {"Cache-Control": "no-store"}
@@ -422,26 +449,103 @@ class ApertonodoStreamView(HomeAssistantView):
             if method == "HEAD":
                 return web.Response(status=upstream_resp.status, headers=out_headers)
 
+            # Pre-flight: read the first non-empty chunk before sending HTTP 200 headers so
+            # empty or malformed streams fail cleanly with 502 and can be auto-skipped.
+            chunk_iter = upstream_resp.content.iter_chunked(STREAM_CHUNK_SIZE)
+            first_chunk = b""
+            async for chunk in chunk_iter:
+                if chunk:
+                    first_chunk = chunk
+                    break
+            if not first_chunk:
+                _LOGGER.warning("Stream proxy received empty body for grant %s", grant_id[:8])
+                self._store.mark_stream_failed(grant_id, "empty_stream")
+                return web.Response(status=502)
+
+            is_from_start = not range_header or range_header.strip().lower().startswith("bytes=0-")
+            ct = out_headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if (
+                is_from_start
+                and ct in ("audio/flac", "audio/x-flac")
+                and len(first_chunk) >= 4
+                and not (first_chunk.startswith(b"fLaC") or first_chunk.startswith(b"ID3"))
+            ):
+                _LOGGER.warning(
+                    "Stream proxy rejected invalid FLAC header (%r) for grant %s",
+                    first_chunk[:8],
+                    grant_id[:8],
+                )
+                self._store.mark_stream_failed(grant_id, "invalid_flac_header")
+                return web.Response(status=502)
+
             stream_resp = web.StreamResponse(
                 status=upstream_resp.status,
                 headers=out_headers,
             )
             await stream_resp.prepare(request)
+            prepared = True
 
-            async for chunk in upstream_resp.content.iter_chunked(STREAM_CHUNK_SIZE):
+            await stream_resp.write(first_chunk)
+            total_bytes = len(first_chunk)
+            fresh_grant.bytes_sent = total_bytes
+
+            last_t = time.monotonic()
+            async for chunk in chunk_iter:
+                now_t = time.monotonic()
+                if now_t - last_t > 3.0:
+                    _LOGGER.warning("Stream proxy upstream gap %.2fs", now_t - last_t)
                 if not chunk:
+                    last_t = now_t
                     continue
                 await stream_resp.write(chunk)
+                total_bytes += len(chunk)
+                fresh_grant.bytes_sent = total_bytes
+                after_t = time.monotonic()
+                if after_t - now_t > 1.0:
+                    _LOGGER.debug("Stream proxy downstream backpressure %.2fs", after_t - now_t)
+                last_t = after_t
+
+            expected_len_raw = out_headers.get("Content-Length")
+            if is_from_start and expected_len_raw and expected_len_raw.isdigit():
+                expected_len = int(expected_len_raw)
+                if expected_len > 0 and total_bytes < expected_len:
+                    _LOGGER.warning(
+                        "Stream proxy truncated body (%d/%d bytes) for grant %s",
+                        total_bytes,
+                        expected_len,
+                        grant_id[:8],
+                    )
+                    self._store.mark_stream_failed(grant_id, "truncated_stream")
+            elif is_from_start and ct in ("audio/flac", "audio/x-flac") and total_bytes < 4096:
+                _LOGGER.warning(
+                    "Stream proxy suspiciously short FLAC (%d bytes) for grant %s",
+                    total_bytes,
+                    grant_id[:8],
+                )
+                self._store.mark_stream_failed(grant_id, "truncated_flac")
 
             await stream_resp.write_eof()
+            fresh_grant.eof_mono = time.monotonic()
             return stream_resp
-        except ConnectionResetError, aiohttp.ClientConnectionError, asyncio.CancelledError:
-            _LOGGER.debug("Stream client disconnected")
+        except TimeoutError:
+            _LOGGER.warning("Stream proxy upstream read timeout")
+            self._store.mark_stream_failed(grant_id, "upstream_timeout")
+            if prepared:
+                return stream_resp
+            return web.Response(status=504)
+        except (ConnectionResetError, aiohttp.ClientConnectionError, asyncio.CancelledError) as err:
+            _LOGGER.debug("Stream proxy disconnected: %s", type(err).__name__)
             raise
         except ApertonodoRedirectError:
             _LOGGER.warning("Blocked upstream redirect during stream proxy")
+            self._store.mark_stream_failed(grant_id, "upstream_redirect")
+            if prepared:
+                return stream_resp
             return web.Response(status=502)
         except ApertonodoConnectionError:
+            self._store.mark_stream_failed(grant_id, "upstream_connection_error")
+            if prepared:
+                return stream_resp
             return web.Response(status=502)
         finally:
             if upstream_resp is not None:

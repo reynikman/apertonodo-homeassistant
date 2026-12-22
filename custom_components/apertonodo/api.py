@@ -329,6 +329,25 @@ class ApertonodoApiClient:
             return data["tracks"]
         return []
 
+    async def add_favorite(
+        self,
+        track_id: str,
+        *,
+        artwork_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Add a track to the user's Favorites (idempotent on server)."""
+        payload: dict[str, Any] = {"track_id": validate_uuid(track_id)}
+        if artwork_url and artwork_url.startswith("/v1/covers/"):
+            payload["artwork_url"] = artwork_url
+        data = await self._request_json("POST", "/v1/favorites", json_body=payload)
+        return data if isinstance(data, dict) else {}
+
+    async def remove_favorite(self, track_id: str) -> dict[str, Any]:
+        """Remove a track from the user's Favorites (idempotent on server)."""
+        payload: dict[str, Any] = {"track_id": validate_uuid(track_id)}
+        data = await self._request_json("POST", "/v1/favorites/remove", json_body=payload)
+        return data if isinstance(data, dict) else {}
+
     async def playlists(self) -> list[dict[str, Any]]:
         """Fetch user's playlists."""
         data = await self._request_json("GET", "/v1/playlists")

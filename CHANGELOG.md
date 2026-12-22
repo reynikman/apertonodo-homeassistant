@@ -2,6 +2,19 @@
 
 All notable changes to `apertonodo-homeassistant` will be documented in this file.
 
+## [0.2.1] - 2026-12-22
+
+### Added
+- **Similar-artist radio mode (`kind="similar"`):** Added explicit `similar` playback mode to `apertonodo__play_music` LLM tool, `ApertonodoPlayMusic` intent, and `async_play_similar_query()` — races up to 3 top similar artists in parallel via `asyncio.as_completed()`, starts immediately from popular studio tracks, and continues in `mix` mode even when global `auto_continue` is set to `artist`.
+- **Like / Unlike to Favorites:** Added `add_favorite()` (`POST /v1/favorites`) and `remove_favorite()` (`POST /v1/favorites/remove`) in `ApertonodoClient`, `QueueManager.async_set_current_favorite()` (with ACL, active-track, and music-only guards), `action="like"` / `action="unlike"` in `apertonodo__queue_control` and `ApertonodoQueueControl` intent, and the `apertonodo.set_current_favorite` service with full EN/RU translations.
+- **Broken-stream detection & auto-skip:** Added pre-flight stream inspection in `ApertonodoStreamView` (rejects empty bodies and invalid FLAC headers with HTTP 502 before preparing response, tracks truncated streams and EOF timestamps) and automatic next-track skip in `QueueManager` on confirmed proxy failures, aborted buffering, or decoder crashes immediately after EOF (capped at `MAX_CONSECUTIVE_SKIP = 3`, preserving manual Stop).
+- **Pre-HTTP play request cancellation (`request_gen`):** Allocates a monotonic per-target request generation before network search I/O so `async_clear` / Stop or a newer play request immediately invalidates any slow in-flight search.
+- **Studio-first track ranking:** Deprioritizes live/concert/unplugged/bootleg recordings in search, artist playback, and auto-mix replenishment unless explicitly requested, and keeps an immediate local studio buffer of up to 8 unique seed-artist tracks in `async_play_search_query()`.
+
+### Fixed
+- **ESPHome `seen_playing` across track switches:** Preserves `seen_playing` and `play_started_mono` after `play_media` when an ESPHome media player is already in `PLAYING` state so natural end auto-advance remains reliable after `async_next`.
+- **Proxy log hygiene:** Downgraded normal 1× playback downstream backpressure logs to `DEBUG` and raised upstream stall warning threshold to `> 3.0s`.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

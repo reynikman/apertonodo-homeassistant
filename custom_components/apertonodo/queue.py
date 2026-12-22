@@ -178,6 +178,7 @@ class PlayerQueue:
     progress_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     last_progress_ts: dict[str, datetime] = field(default_factory=dict)
     finalized_keys: set[str] = field(default_factory=set)
+    consecutive_stream_failures: int = 0
 
     @property
     def current_item(self) -> QueueItem | None:
@@ -220,6 +221,24 @@ class QueueManager:
         self._hass = hass
         self._queues: dict[str, PlayerQueue] = {}  # owner_key -> PlayerQueue
         self._listeners: dict[str, Callable[[], None]] = {}  # owner_key -> unsub
+        self._request_gens: dict[str, int] = {}  # owner_key -> monotonic pre-HTTP play request gen
+
+    def begin_play_request(self, target_entity_id: str) -> int:
+        """Allocate a monotonic play request generation for target BEFORE any network I/O."""
+        owner_key = self._owner_key_for_entity(target_entity_id)
+        gen = self._request_gens.get(owner_key, 0) + 1
+        self._request_gens[owner_key] = gen
+        return gen
+
+    def invalidate_play_requests(self, target_entity_id: str) -> None:
+        """Invalidate any in-flight pre-HTTP play request for target (e.g. on Stop/Clear)."""
+        owner_key = self._owner_key_for_entity(target_entity_id)
+        self._request_gens[owner_key] = self._request_gens.get(owner_key, 0) + 1
+
+    def is_play_request_current(self, target_entity_id: str, req_gen: int) -> bool:
+        """Return True iff req_gen is still the latest play request for target."""
+        owner_key = self._owner_key_for_entity(target_entity_id)
+        return self._request_gens.get(owner_key) == req_gen
 
     def _owner_key_for_entity(self, target_entity_id: str) -> str:
         """Bind ownership to physical device_id when available (covers sibling entities on one device)."""
@@ -474,6 +493,7 @@ class QueueManager:
         seed_artist: str | None = None,
         seen_track_ids: set[str] | None = None,
         seen_title_keys: set[str] | None = None,
+        expected_request_gen: int | None = None,
     ) -> QueueItem:
         """Replace device queue with items and start playback with lock-free network resolve."""
         if not items:
@@ -487,6 +507,11 @@ class QueueManager:
         self._ensure_listener(queue.owner_key)
 
         async with queue.lock:
+            if expected_request_gen is not None:
+                if self._request_gens.get(queue.owner_key) != expected_request_gen:
+                    raise HomeAssistantError("Playback cancelled")
+            else:
+                self._request_gens[queue.owner_key] = self._request_gens.get(queue.owner_key, 0) + 1
             # If another account currently owns this physical device, verify caller can replace it.
             if (
                 queue.active
@@ -528,6 +553,7 @@ class QueueManager:
             queue.context = context
             queue.finalized_keys.clear()
             queue.seen_playing = False
+            queue.consecutive_stream_failures = 0
             queue.current_grant_id = None
             queue.current_external_url = None
 
@@ -558,6 +584,7 @@ class QueueManager:
                 self._release_locked(queue)
                 expected_gen = -1
             else:
+                queue.consecutive_stream_failures = 0
                 queue.index += 1
                 queue.generation += 1
                 expected_gen = queue.generation
@@ -588,6 +615,7 @@ class QueueManager:
                 return None
             prev_final = self._snapshot_finalize_locked(queue, natural_end=False)
             queue.cancel_background_tasks(include_resolve=True)
+            queue.consecutive_stream_failures = 0
             if queue.index > 0 and queue.current_listened_ms() <= 5000:
                 queue.index -= 1
             queue.generation += 1
@@ -767,8 +795,9 @@ class QueueManager:
         only_entry_id: str | None = None,
         bypass_acl: bool = False,
     ) -> None:
-        """Immediately release ownership and cancel any in-flight resolve/seek/prefetch."""
+        """Immediately release ownership and cancel any in-flight resolve/seek/prefetch/search."""
         await self._async_ensure_target_control_permission(target_entity_id, context)
+        self.invalidate_play_requests(target_entity_id)
         queue = self.get_queue(target_entity_id)
         if queue is None:
             return
@@ -783,6 +812,58 @@ class QueueManager:
 
         if prev_final is not None:
             await self._persist_finalization(*prev_final)
+
+    async def async_set_current_favorite(
+        self,
+        target_entity_id: str,
+        *,
+        liked: bool,
+        context: Context | None = None,
+        only_entry_id: str | None = None,
+    ) -> QueueItem:
+        """Add or remove the currently playing music track in Favorites."""
+        await self._async_ensure_target_control_permission(target_entity_id, context)
+        queue = self.get_queue(target_entity_id)
+        if queue is None:
+            raise HomeAssistantError("No active Apertonodo track is currently playing")
+
+        async with queue.lock:
+            if not queue.active or queue.current_item is None:
+                raise HomeAssistantError("No active Apertonodo track is currently playing")
+            if not self._assert_queue_access_locked(queue, context, only_entry_id=only_entry_id):
+                raise Unauthorized(
+                    context=context,
+                    entity_id=target_entity_id,
+                    permission="apertonodo_account_access",
+                )
+            if queue.resolve_task is not None and not queue.resolve_task.done() and not queue.seen_playing:
+                raise HomeAssistantError("Track is still loading, try again in a moment")
+            item = queue.current_item
+            if item.kind != "track":
+                raise HomeAssistantError("Only music tracks can be added to Favorites")
+            if not item.track_id:
+                raise HomeAssistantError("Current track cannot be saved to Favorites")
+            entry_id = queue.entry_id
+            track_id = item.track_id
+            artwork_path = item.artwork_path
+
+        resolved = self._get_runtime(entry_id)
+        if resolved is None:
+            raise HomeAssistantError("Apertonodo integration is not loaded")
+        _, runtime = resolved
+
+        try:
+            if liked:
+                await runtime.client.add_favorite(track_id, artwork_url=artwork_path)
+            else:
+                await runtime.client.remove_favorite(track_id)
+        except ApertonodoAuthError as err:
+            runtime.schedule_auth_check()
+            raise HomeAssistantError("Apertonodo authentication expired") from err
+        except (ApertonodoError, ValueError) as err:
+            raise HomeAssistantError(f"Failed to update Favorites: {err}") from err
+
+        return item
 
     async def async_release_entry(self, entry_id: str) -> None:
         """Cancel and release queues owned by entry_id without removing listener of a newer queue."""
@@ -827,6 +908,7 @@ class QueueManager:
         queue.play_started_mono = None
         queue.accumulated_play_ms = 0
         queue.seen_playing = False
+        queue.consecutive_stream_failures = 0
         queue.playing_event.clear()
         queue.auto_continue_mode = AUTO_CONTINUE_OFF
         queue.seed_artist = None
@@ -968,6 +1050,14 @@ class QueueManager:
                         if grant_id:
                             runtime.proxy_store.revoke_grant(grant_id)
                         raise HomeAssistantError("Playback interrupted")
+
+                    if self._is_esphome_player(target_entity_id):
+                        cur_state = self._hass.states.get(target_entity_id)
+                        if cur_state is not None and cur_state.state == MediaPlayerState.PLAYING:
+                            queue.seen_playing = True
+                            queue.playing_event.set()
+                            if queue.play_started_mono is None:
+                                queue.play_started_mono = time.monotonic()
 
                     if item.resume_position_ms > 0:
                         queue.seek_task = self._hass.async_create_background_task(
@@ -1136,11 +1226,24 @@ class QueueManager:
         except asyncio.CancelledError:
             raise
         except ApertonodoError as err:
-            _LOGGER.debug("Auto-mix replenish failed for '%s': %s", seed, type(err).__name__)
+            _LOGGER.warning("Auto-mix replenish failed for '%s': %s", seed, err)
             return
 
-        random.shuffle(artist_tracks)
-        random.shuffle(similar_tracks)
+        def _shuffle_studio_first(pool: list[tuple[dict[str, Any], str]]) -> list[tuple[dict[str, Any], str]]:
+            studio, live = [], []
+            for entry_pair in pool:
+                tr = entry_pair[0]
+                meta = f"{tr.get('title') or ''} {tr.get('album') or tr.get('album_title') or ''}".lower()
+                if any(tok in meta for tok in ("live", "concert", "unplugged", "концерт", "вживую")):
+                    live.append(entry_pair)
+                else:
+                    studio.append(entry_pair)
+            random.shuffle(studio)
+            random.shuffle(live)
+            return studio + live
+
+        artist_tracks = _shuffle_studio_first(artist_tracks)
+        similar_tracks = _shuffle_studio_first(similar_tracks)
 
         merged: list[tuple[dict[str, Any], str]] = []
         if mode == AUTO_CONTINUE_MIX and similar_tracks:
@@ -1516,26 +1619,91 @@ class QueueManager:
                         queue.generation,
                     )
                 async_dispatcher_send(self._hass, SIGNAL_QUEUE_UPDATED, queue.target_entity_id)
-            elif new_val == MediaPlayerState.IDLE and old_val == MediaPlayerState.PLAYING:
-                # 5. PLAYING -> IDLE: reject ambiguous IDLE (missing/foreign ID or premature Stop).
+            elif new_val == MediaPlayerState.IDLE and old_val in (
+                MediaPlayerState.PLAYING,
+                MediaPlayerState.BUFFERING,
+            ):
+                # 5. PLAYING/BUFFERING -> IDLE: distinguish natural end, broken stream, and manual Stop.
                 id_matches = self._is_owned_state_content(queue, content_id)
                 item = queue.current_item
                 can_auto = self._auto_advance_allowed(queue.target_entity_id)
                 is_natural = bool(
-                    queue.seen_playing and id_matches and self._reached_natural_end(queue, item, new_state)
+                    old_val == MediaPlayerState.PLAYING
+                    and queue.seen_playing
+                    and id_matches
+                    and self._reached_natural_end(queue, item, new_state)
                 )
 
-                prev_final = self._snapshot_finalize_locked(queue, natural_end=is_natural)
-                queue.cancel_background_tasks(include_resolve=True)
+                stream_failure: str | None = None
+                if not is_natural and can_auto and id_matches:
+                    resolved_rt = self._get_runtime(queue.entry_id)
+                    if resolved_rt is not None:
+                        _, rt = resolved_rt
+                        stream_failure = rt.proxy_store.get_stream_failure(queue.current_grant_id)
+                        if stream_failure is None:
+                            eof_mono = rt.proxy_store.get_stream_eof_mono(queue.current_grant_id)
+                            if eof_mono is not None and (time.monotonic() - eof_mono) <= 3.0:
+                                stream_failure = "premature_eof_decoder_error"
+                    if stream_failure is None and old_val == MediaPlayerState.BUFFERING and not queue.seen_playing:
+                        stream_failure = "buffering_aborted"
 
-                if not is_natural or not can_auto:
-                    self._release_locked(queue)
-                elif queue.index + 1 < len(queue.items):
+                should_skip_broken = bool(
+                    stream_failure is not None
+                    and can_auto
+                    and queue.index + 1 < len(queue.items)
+                    and queue.consecutive_stream_failures < MAX_CONSECUTIVE_SKIP
+                )
+
+                if should_skip_broken:
+                    queue.consecutive_stream_failures += 1
+                    _LOGGER.warning(
+                        "Auto-skipping broken Apertonodo stream (%s, attempt %d/%d) on %s: %s — %s",
+                        stream_failure,
+                        queue.consecutive_stream_failures,
+                        MAX_CONSECUTIVE_SKIP,
+                        queue.target_entity_id,
+                        item.artist if item else "",
+                        item.title if item else "",
+                    )
+                    if queue.current_grant_id:
+                        resolved_rt = self._get_runtime(queue.entry_id)
+                        if resolved_rt is not None:
+                            resolved_rt[1].proxy_store.revoke_grant(queue.current_grant_id)
+                    queue.cancel_background_tasks(include_resolve=True)
                     queue.index += 1
                     queue.generation += 1
                     advance_gen = queue.generation
                 else:
-                    self._release_locked(queue)
+                    prev_final = self._snapshot_finalize_locked(queue, natural_end=is_natural)
+                    queue.cancel_background_tasks(include_resolve=True)
+
+                    if not is_natural or not can_auto:
+                        _LOGGER.info(
+                            "Queue end (no auto-advance) target=%s natural=%s auto=%s "
+                            "seen=%s id_match=%s fail=%s index=%d size=%d",
+                            queue.target_entity_id,
+                            is_natural,
+                            can_auto,
+                            queue.seen_playing,
+                            id_matches,
+                            stream_failure,
+                            queue.index,
+                            len(queue.items),
+                        )
+                        self._release_locked(queue)
+                    elif queue.index + 1 < len(queue.items):
+                        queue.consecutive_stream_failures = 0
+                        queue.index += 1
+                        queue.generation += 1
+                        advance_gen = queue.generation
+                    else:
+                        _LOGGER.info(
+                            "Queue finished (end of list) target=%s index=%d size=%d",
+                            queue.target_entity_id,
+                            queue.index,
+                            len(queue.items),
+                        )
+                        self._release_locked(queue)
 
         if prev_final is not None:
             await self._persist_finalization(*prev_final)
@@ -1554,5 +1722,7 @@ class QueueManager:
             )
 
         if advance_gen is not None:
-            with contextlib.suppress(HomeAssistantError):
+            try:
                 await self._run_start_from_index(queue, advance_gen)
+            except HomeAssistantError as err:
+                _LOGGER.warning("Auto-advance failed for %s: %s", queue.target_entity_id, err)

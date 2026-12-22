@@ -101,6 +101,7 @@ SERVICE_NEXT_TRACK: Final = "next_track"
 SERVICE_PREVIOUS_TRACK: Final = "previous_track"
 SERVICE_SHUFFLE_QUEUE: Final = "shuffle_queue"
 SERVICE_CLEAR_QUEUE: Final = "clear_queue"
+SERVICE_SET_CURRENT_FAVORITE: Final = "set_current_favorite"
 SERVICE_TRANSFER_PLAYBACK: Final = "transfer_playback"
 
 # Intents

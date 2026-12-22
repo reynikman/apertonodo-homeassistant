@@ -308,6 +308,24 @@
         }
       }
     },
+    "set_current_favorite": {
+      "name": "Like or unlike current track",
+      "description": "Add or remove the currently playing Apertonodo music track in Favorites.",
+      "fields": {
+        "liked": {
+          "name": "Liked",
+          "description": "True to add to Favorites (like), false to remove from Favorites (unlike)."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
     "transfer_playback": {
       "name": "Transfer playback",
       "description": "Transfer the active Apertonodo queue, current track, and playback position to another media player.",

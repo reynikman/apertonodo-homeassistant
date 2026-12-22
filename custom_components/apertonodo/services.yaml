@@ -178,6 +178,23 @@ clear_queue:
       selector:
         text:
 
+set_current_favorite:
+  fields:
+    liked:
+      required: false
+      default: true
+      selector:
+        boolean:
+    target_player:
+      required: false
+      selector:
+        entity:
+          domain: media_player
+    entry_id:
+      required: false
+      selector:
+        text:
+
 transfer_playback:
   fields:
     target_player:

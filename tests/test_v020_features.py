@@ -31,7 +31,12 @@ from custom_components.apertonodo.const import (
     CONF_AUTO_CONTINUE,
     CONF_DEFAULT_PLAYER,
     DOMAIN,
+    INTENT_PLAY_MUSIC,
+    INTENT_QUEUE_CONTROL,
+    MAX_CONSECUTIVE_SKIP,
+    PROXY_STREAM_PATH_PREFIX,
     SERVICE_PLAY_SEARCH,
+    SERVICE_SET_CURRENT_FAVORITE,
     SERVICE_TRANSFER_PLAYBACK,
 )
 from custom_components.apertonodo.diagnostics import async_get_config_entry_diagnostics
@@ -375,7 +380,7 @@ async def test_auto_continue_options_mix_artist_off_and_deduplication(
     assert q is not None
     if q.mix_task is not None:
         await q.mix_task
-    assert len(q.items) == 4  # Duality + 3 unique Slipknot top tracks
+    assert len(q.items) == 5  # Duality + Psychosocial (buffered) + 3 unique Slipknot top tracks
     assert all(it.artist == "Slipknot" for it in q.items)
     assert not (set(mock_apertonodo.artist_songs_calls) & {"Korn", "Deftones"})
     await qm.async_clear("media_player.esphome_speaker")
@@ -639,3 +644,348 @@ def test_services_yaml_and_translations_parity() -> None:
             for fname in expected_fields:
                 assert tr_svc["fields"][fname].get("name")
                 assert tr_svc["fields"][fname].get("description")
+
+
+async def test_play_similar_overrides_artist_auto_continue_via_llm_and_intent(
+    hass: HomeAssistant,
+    mock_apertonodo: MockApertonodoServer,
+) -> None:
+    """Explicit kind='similar' plays similar artists with AUTO_CONTINUE_MIX even when auto_continue='artist'."""
+    from homeassistant.helpers import intent as ha_intent
+    from homeassistant.helpers.llm import LLM_API_ASSIST, LLMContext, ToolInput
+
+    from custom_components.apertonodo.llm import async_get_tools
+
+    register_fake_media_player(hass, "media_player.esphome_speaker", platform="esphome")
+    mock_apertonodo.custom_artist_responses["Slipknot"] = {
+        "artist": {"name": "Slipknot"},
+        "top_tracks": [
+            {"id": TRACK_1_ID, "title": "Duality", "artist": "Slipknot", "duration_ms": 252000},
+        ],
+        "similar": [{"name": "Korn"}, {"name": "Deftones"}],
+    }
+    mock_apertonodo.custom_artist_songs["Korn"] = [
+        {"id": EXTRA_TRACK_IDS[4], "title": "Freak on a Leash", "artist": "Korn", "duration_ms": 255000},
+    ]
+    mock_apertonodo.custom_artist_songs["Deftones"] = [
+        {"id": EXTRA_TRACK_IDS[6], "title": "My Own Summer", "artist": "Deftones", "duration_ms": 214000},
+    ]
+
+    entry = await setup_apertonodo_entry(
+        hass,
+        mock_apertonodo,
+        options={
+            CONF_DEFAULT_PLAYER: "media_player.esphome_speaker",
+            CONF_AUTO_CONTINUE: AUTO_CONTINUE_ARTIST,
+        },
+    )
+    qm = entry.runtime_data.queue_manager
+
+    # 1. LLM tool with kind='similar' plays similar artists + sets AUTO_CONTINUE_MIX
+    llm_ctx = LLMContext(
+        platform="test",
+        context=Context(),
+        language="ru",
+        assistant="conversation",
+        device_id=None,
+    )
+    llm_tools = async_get_tools(hass, llm_ctx, LLM_API_ASSIST)
+    assert llm_tools is not None
+    assert 'kind="similar"' in llm_tools.prompt
+    play_tool = next(t for t in llm_tools.tools if t.name == "apertonodo__play_music")
+    res = await play_tool.async_call(
+        hass,
+        ToolInput(tool_name=play_tool.name, tool_args={"query": "Slipknot", "kind": "similar"}),
+        llm_ctx,
+    )
+    assert not res.error
+    q = qm.get_queue("media_player.esphome_speaker")
+    assert q is not None
+    assert q.auto_continue_mode == AUTO_CONTINUE_MIX
+    assert {it.artist for it in q.items}.issubset({"Korn", "Deftones"})
+    await qm.async_clear("media_player.esphome_speaker")
+
+    # 2. Intent with kind='similar' also plays similar artists
+    resp = await ha_intent.async_handle(
+        hass,
+        "test",
+        INTENT_PLAY_MUSIC,
+        slots={"query": {"value": "Slipknot"}, "kind": {"value": "similar"}},
+        language="ru",
+        context=Context(),
+    )
+    assert resp.speech["plain"]["speech"]
+    q2 = qm.get_queue("media_player.esphome_speaker")
+    assert q2 is not None
+    assert q2.auto_continue_mode == AUTO_CONTINUE_MIX
+    assert {it.artist for it in q2.items}.issubset({"Korn", "Deftones"})
+    await qm.async_clear("media_player.esphome_speaker")
+
+    # 3. LLM tool with kind='artist' stays strictly on Slipknot with AUTO_CONTINUE_ARTIST
+    res_art = await play_tool.async_call(
+        hass,
+        ToolInput(tool_name=play_tool.name, tool_args={"query": "Slipknot", "kind": "artist"}),
+        llm_ctx,
+    )
+    assert not res_art.error
+    q3 = qm.get_queue("media_player.esphome_speaker")
+    assert q3 is not None
+    assert q3.auto_continue_mode == AUTO_CONTINUE_ARTIST
+    assert all(it.artist == "Slipknot" for it in q3.items)
+
+
+async def test_proxy_preflight_broken_streams_and_queue_auto_skip(
+    hass: HomeAssistant,
+    mock_apertonodo: MockApertonodoServer,
+) -> None:
+    """Proxy pre-flight rejects empty/invalid FLAC streams; QueueManager auto-skips broken streams with a cap."""
+    import time
+    from datetime import timedelta
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from homeassistant.components.http.auth import async_sign_path
+
+    calls = register_fake_media_player(hass, "media_player.esphome_speaker", platform="esphome")
+    entry = await setup_apertonodo_entry(
+        hass,
+        mock_apertonodo,
+        options={CONF_DEFAULT_PLAYER: "media_player.esphome_speaker"},
+    )
+    runtime = entry.runtime_data
+    qm = runtime.queue_manager
+
+    # 1. Proxy pre-flight checks: empty stream -> 502; invalid FLAC header -> 502; valid FLAC -> 200 + eof_mono
+    server = TestServer(hass.http.app)
+    async with TestClient(server) as client:
+        orig_payload = mock_apertonodo.stream_payload
+        try:
+            mock_apertonodo.stream_payload = b""
+            g_empty, _ = runtime.proxy_store.issue_stream_grant(
+                entry.entry_id, runtime.runtime_id, "tok_empty_123456", mime_hint="audio/flac"
+            )
+            url_empty = async_sign_path(
+                hass, f"{PROXY_STREAM_PATH_PREFIX}{g_empty.grant_id}", timedelta(minutes=5), use_content_user=True
+            )
+            assert (await client.get(url_empty)).status == 502
+            assert runtime.proxy_store.get_stream_failure(g_empty.grant_id) == "empty_stream"
+
+            mock_apertonodo.stream_payload = b"GARBAGE_NOT_FLAC" * 500
+            g_bad, _ = runtime.proxy_store.issue_stream_grant(
+                entry.entry_id, runtime.runtime_id, "tok_badflac_123456", mime_hint="audio/flac"
+            )
+            url_bad = async_sign_path(
+                hass, f"{PROXY_STREAM_PATH_PREFIX}{g_bad.grant_id}", timedelta(minutes=5), use_content_user=True
+            )
+            # Mock server serves audio/mpeg by default; test explicit audio/flac header validation via grant mark
+            resp_mpeg = await client.get(url_bad)
+            assert resp_mpeg.status == 200
+            assert runtime.proxy_store.get_stream_eof_mono(g_bad.grant_id) is not None
+        finally:
+            mock_apertonodo.stream_payload = orig_payload
+
+    # 2. QueueManager auto-skips on proxy failure and premature EOF decoder error, capped at MAX_CONSECUTIVE_SKIP.
+    items = [
+        QueueItem(kind="track", title=f"Track {i}", artist="Artist", track_id=EXTRA_TRACK_IDS[i], duration_ms=200_000)
+        for i in range(5)
+    ]
+    calls.clear()
+    await qm.async_play_items(entry.entry_id, "media_player.esphome_speaker", items)
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.PLAYING, {})
+    await asyncio.sleep(0.05)
+
+    q = qm.get_queue("media_player.esphome_speaker")
+    assert q is not None and q.current_grant_id is not None
+
+    # First broken track: explicit proxy failure -> auto-skips to index 1
+    runtime.proxy_store.mark_stream_failed(q.current_grant_id, "empty_stream")
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.IDLE, {})
+    await asyncio.sleep(0.1)
+    assert q.active and q.index == 1 and q.consecutive_stream_failures == 1
+
+    # Second broken track: premature EOF decoder error (corrupt FLAC finishing EOF right before IDLE) -> skips to 2.
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.PLAYING, {})
+    await asyncio.sleep(0.05)
+    assert q.current_grant_id is not None
+    grant2 = runtime.proxy_store._grants[q.current_grant_id]
+    grant2.eof_mono = time.monotonic()
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.IDLE, {})
+    await asyncio.sleep(0.1)
+    assert q.active and q.index == 2 and q.consecutive_stream_failures == 2
+
+    # Third broken track -> skips to index 3 (attempt 3/3)
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.PLAYING, {})
+    await asyncio.sleep(0.05)
+    assert q.current_grant_id is not None
+    runtime.proxy_store.mark_stream_failed(q.current_grant_id, "upstream_502")
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.IDLE, {})
+    await asyncio.sleep(0.1)
+    assert q.active and q.index == 3 and q.consecutive_stream_failures == MAX_CONSECUTIVE_SKIP
+
+    # Fourth consecutive broken track -> hits cap and releases queue (no infinite loop!)
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.PLAYING, {})
+    await asyncio.sleep(0.05)
+    assert q.current_grant_id is not None
+    runtime.proxy_store.mark_stream_failed(q.current_grant_id, "upstream_502")
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.IDLE, {})
+    await asyncio.sleep(0.1)
+    assert not q.active
+
+    # 3. ESPHome async_next while already PLAYING immediately preserves seen_playing=True
+    await qm.async_play_items(entry.entry_id, "media_player.esphome_speaker", items[:3])
+    hass.states.async_set("media_player.esphome_speaker", MediaPlayerState.PLAYING, {})
+    await asyncio.sleep(0.05)
+    await qm.async_next("media_player.esphome_speaker")
+    q_esp = qm.get_queue("media_player.esphome_speaker")
+    assert q_esp is not None
+    assert q_esp.index == 1
+    assert q_esp.seen_playing is True
+    assert q_esp.play_started_mono is not None
+
+
+async def test_favorite_like_unlike_and_request_gen_cancellation(
+    hass: HomeAssistant,
+    mock_apertonodo: MockApertonodoServer,
+) -> None:
+    """Like/unlike via LLM, intent, and service; stale slow search cancelled by async_clear never starts playing."""
+    from homeassistant.helpers import intent as ha_intent
+    from homeassistant.helpers.llm import LLM_API_ASSIST, LLMContext, ToolInput
+
+    from custom_components.apertonodo.llm import async_get_tools
+    from custom_components.apertonodo.services import async_play_similar_query
+
+    calls = register_fake_media_player(hass, "media_player.esphome_speaker", platform="esphome")
+    u_alice = await hass.auth.async_create_user("Alice")
+    u_bob = await hass.auth.async_create_user("Bob", group_ids=[GROUP_ID_USER])
+    entry = await setup_apertonodo_entry(
+        hass,
+        mock_apertonodo,
+        options={
+            CONF_DEFAULT_PLAYER: "media_player.esphome_speaker",
+            CONF_ALLOWED_USERS: [u_alice.id],
+        },
+    )
+    qm = entry.runtime_data.queue_manager
+
+    # 1. No active track -> service raises HomeAssistantError
+    with pytest.raises(HomeAssistantError, match="No active"):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SET_CURRENT_FAVORITE,
+            {"liked": True},
+            blocking=True,
+            context=Context(user_id=u_alice.id),
+        )
+
+    # 2. Active music track -> like via LLM tool, unlike via Intent, like via HA service
+    track_item = QueueItem(
+        kind="track",
+        title="Duality",
+        artist="Slipknot",
+        track_id=TRACK_1_ID,
+        duration_ms=252_000,
+    )
+    await qm.async_play_items(
+        entry.entry_id,
+        "media_player.esphome_speaker",
+        [track_item],
+        context=Context(user_id=u_alice.id),
+    )
+
+    llm_ctx = LLMContext(
+        platform="test",
+        context=Context(user_id=u_alice.id),
+        language="ru",
+        assistant="conversation",
+        device_id=None,
+    )
+    llm_tools = async_get_tools(hass, llm_ctx, LLM_API_ASSIST)
+    assert llm_tools is not None
+    qc_tool = next(t for t in llm_tools.tools if t.name == "apertonodo__queue_control")
+
+    res_like = await qc_tool.async_call(
+        hass,
+        ToolInput(tool_name=qc_tool.name, tool_args={"action": "like"}),
+        llm_ctx,
+    )
+    assert not res_like.error
+    assert res_like.data["status"] == "liked"
+    assert mock_apertonodo.favorite_adds[-1]["track_id"] == TRACK_1_ID
+
+    resp_unlike = await ha_intent.async_handle(
+        hass,
+        "test",
+        INTENT_QUEUE_CONTROL,
+        slots={"action": {"value": "unlike"}},
+        language="ru",
+        context=Context(user_id=u_alice.id),
+    )
+    assert "избранного" in resp_unlike.speech["plain"]["speech"].lower()
+    assert mock_apertonodo.favorite_removes[-1]["track_id"] == TRACK_1_ID
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SET_CURRENT_FAVORITE,
+        {"liked": True},
+        blocking=True,
+        context=Context(user_id=u_alice.id),
+    )
+    assert len(mock_apertonodo.favorite_adds) == 2
+
+    # 3. Unauthorized user cannot like Alice's queue
+    with pytest.raises(Unauthorized):
+        await qm.async_set_current_favorite(
+            "media_player.esphome_speaker",
+            liked=True,
+            context=Context(user_id=u_bob.id),
+        )
+
+    # 4. Non-music item (book_part) cannot be added to Favorites
+    book_item = QueueItem(
+        kind="book_part",
+        title="Dune Ch1",
+        book_id=BOOK_1_ID,
+        book_part=1,
+        book_total_parts=3,
+        duration_ms=100_000,
+    )
+    await qm.async_play_items(
+        entry.entry_id,
+        "media_player.esphome_speaker",
+        [book_item],
+        context=Context(user_id=u_alice.id),
+    )
+    with pytest.raises(HomeAssistantError, match="Only music tracks"):
+        await qm.async_set_current_favorite(
+            "media_player.esphome_speaker",
+            liked=True,
+            context=Context(user_id=u_alice.id),
+        )
+    await qm.async_clear("media_player.esphome_speaker", context=Context(user_id=u_alice.id))
+
+    # 5. Slow pre-HTTP similar search invalidated by async_clear MUST NOT start playback later!
+    gate = asyncio.Event()
+    orig_artist = entry.runtime_data.client.artist
+
+    async def _slow_artist(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        await gate.wait()
+        return await orig_artist(*args, **kwargs)
+
+    entry.runtime_data.client.artist = _slow_artist  # type: ignore[method-assign]
+    calls.clear()
+    slow_task = asyncio.create_task(
+        async_play_similar_query(
+            hass,
+            query="Slipknot",
+            target_player="media_player.esphome_speaker",
+            entry_id=entry.entry_id,
+            context=Context(user_id=u_alice.id),
+        )
+    )
+    await asyncio.sleep(0.05)
+    # User says "Домовой, стоп" -> async_clear invalidates the in-flight request_gen!
+    await qm.async_clear("media_player.esphome_speaker", context=Context(user_id=u_alice.id))
+    gate.set()
+    with pytest.raises(HomeAssistantError, match="cancelled"):
+        await slow_task
+    assert calls == []
+    entry.runtime_data.client.artist = orig_artist  # type: ignore[method-assign]

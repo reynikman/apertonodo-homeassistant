@@ -103,6 +103,8 @@ class MockApertonodoServer:
         self.valid_api_keys: set[str] = {VALID_API_KEY}
         self.stream_payload: bytes = bytes(range(256)) * 64  # 16384 bytes deterministic payload
         self.slow_stream_delay: float = 0.0
+        self.favorite_adds: list[dict[str, Any]] = []
+        self.favorite_removes: list[dict[str, Any]] = []
         self.slow_stream_cancelled: asyncio.Event = asyncio.Event()
         self.playback_delay: float = 0.0
         self.redirect_paths: set[str] = set()
@@ -136,6 +138,8 @@ class MockApertonodoServer:
         app.router.add_get("/v1/artist/songs", self._artist_songs)
         app.router.add_get("/v1/albums/{album_id}", self._album)
         app.router.add_get("/v1/favorites", self._favorites)
+        app.router.add_post("/v1/favorites", self._favorite_add)
+        app.router.add_post("/v1/favorites/remove", self._favorite_remove)
         app.router.add_get("/v1/playlists", self._playlists)
         app.router.add_get("/v1/playlists/{playlist_id}", self._playlist)
         app.router.add_get("/v1/history", self._history_get)
@@ -344,6 +348,22 @@ class MockApertonodoServer:
                 ]
             }
         )
+
+    async def _favorite_add(self, request: web.Request) -> web.Response:
+        self.requests.append((request.method, request.path))
+        if self._check_auth(request) is None:
+            return web.json_response({"status": "unauthorized"}, status=401)
+        body = await request.json()
+        self.favorite_adds.append(body)
+        return web.json_response({"status": "ok"})
+
+    async def _favorite_remove(self, request: web.Request) -> web.Response:
+        self.requests.append((request.method, request.path))
+        if self._check_auth(request) is None:
+            return web.json_response({"status": "unauthorized"}, status=401)
+        body = await request.json()
+        self.favorite_removes.append(body)
+        return web.json_response({"status": "ok"})
 
     async def _playlists(self, request: web.Request) -> web.Response:
         if self._check_auth(request) is None:

@@ -34,6 +34,7 @@ from .services import (
     async_play_playlist_action,
     async_play_podcast_action,
     async_play_search_query,
+    async_play_similar_query,
     resolve_target_player,
 )
 
@@ -209,8 +210,11 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
             p.Optional(
                 "kind",
                 default="search",
-                description="Search type: search (track/general), artist, album, or playlist",
-            ): p.In(["search", "artist", "album", "playlist"]),
+                description=(
+                    "Search type: search (track/general), artist (only this artist), "
+                    "similar (similar artists / radio mix for an artist), album, or playlist"
+                ),
+            ): p.In(["search", "artist", "similar", "album", "playlist"]),
             p.Optional(
                 "target_player",
                 description="Optional media player name or entity_id if not using the default player",
@@ -255,6 +259,15 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
             ctx = llm_context.context
             if kind == "artist":
                 item = await async_play_artist_query(
+                    hass,
+                    query=query,
+                    target_player=target,
+                    entry_id=entry.entry_id,
+                    shuffle=shuffle,
+                    context=ctx,
+                )
+            elif kind == "similar":
+                item = await async_play_similar_query(
                     hass,
                     query=query,
                     target_player=target,
@@ -503,7 +516,10 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
 
     name = "apertonodo__queue_control"
     title = "Control Apertonodo queue"
-    description = "Switch to next/previous track, shuffle, or clear the active Apertonodo playback queue."
+    description = (
+        "Control the active Apertonodo playback queue: next/previous track, shuffle, clear, "
+        "or like/unlike the currently playing track (add/remove in Favorites)."
+    )
     annotations = ToolAnnotations(
         read_only=False,
         destructive=False,
@@ -515,8 +531,8 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
         schema: dict[Any, Any] = {
             p.Required(
                 "action",
-                description="Queue action: next, previous, shuffle, or clear",
-            ): p.In(["next", "previous", "shuffle", "clear"]),
+                description="Queue action: next, previous, shuffle, clear, like (add to Favorites), or unlike (remove)",
+            ): p.In(["next", "previous", "shuffle", "clear", "like", "unlike"]),
             p.Optional("target_player", description="Optional media player name or entity_id"): str,
             p.Optional("area", description="Optional room/area name"): str,
         }
@@ -563,8 +579,25 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
             if action == "shuffle":
                 await runtime.queue_manager.async_set_shuffle(target, True, context=ctx, only_entry_id=entry.entry_id)
                 return ToolResult(data={"status": "shuffled"})
-            await runtime.queue_manager.async_clear(target, context=ctx, only_entry_id=entry.entry_id)
-            return ToolResult(data={"status": "cleared"})
+            if action == "like":
+                item = await runtime.queue_manager.async_set_current_favorite(
+                    target, liked=True, context=ctx, only_entry_id=entry.entry_id
+                )
+                label = f"{item.artist} — {item.title}" if item.artist else item.title
+                return ToolResult(data={"status": "liked", "track": label})
+            if action == "unlike":
+                item = await runtime.queue_manager.async_set_current_favorite(
+                    target, liked=False, context=ctx, only_entry_id=entry.entry_id
+                )
+                label = f"{item.artist} — {item.title}" if item.artist else item.title
+                return ToolResult(data={"status": "unliked", "track": label})
+            if action == "clear":
+                await runtime.queue_manager.async_clear(target, context=ctx, only_entry_id=entry.entry_id)
+                return ToolResult(data={"status": "cleared"})
+            return ToolResult(
+                data={"status": "error", "message": f"Unsupported queue action: {action}"},
+                error=True,
+            )
         except Unauthorized:
             return ToolResult(data={"status": "denied", "message": _msg(lang, "denied")}, error=True)
         except HomeAssistantError as err:
@@ -586,11 +619,16 @@ def _build_static_prompt(language: str | None, *, allow_account_select: bool) ->
         return (
             "Музыка, подкасты и аудиокниги работают через сервер Apertonodo "
             "(голосовой ввод может распознавать слово «Apertonodo» с искажениями вроде «апертонодо» / «аперто надо»):\n"
-            "- Для включения песни, исполнителя, альбома или плейлиста используй apertonodo__play_music.\n"
+            "- Для включения песни, исполнителя, альбома или плейлиста используй apertonodo__play_music "
+            "(если просят «похожее на <артиста>», «что-то вроде <артиста>» или «радио по <артисту>» — "
+            'передавай kind="similar" и имя артиста в query).\n'
             "- Для общей просьбы «включи музыку», «включи избранное» или «включи апертонодо» "
             "без конкретного трека используй apertonodo__play_favorites.\n"
             "- Для подкастов используй apertonodo__play_podcast, для аудиокниг — apertonodo__play_audiobook, "
-            "для управления очередью (следующий/предыдущий трек, перемешать, очистить) — apertonodo__queue_control."
+            "для управления очередью и лайков (следующий/предыдущий трек, перемешать, очистить, "
+            '«поставь лайк»/«добавь в избранное» → action="like", '
+            '«убери лайк»/«удали из избранного» → action="unlike") '
+            "— apertonodo__queue_control."
             f"{account_hint}"
         )
 
@@ -602,11 +640,13 @@ def _build_static_prompt(language: str | None, *, allow_account_select: bool) ->
     )
     return (
         "Music, podcasts, and audiobooks are served by Apertonodo:\n"
-        "- Use apertonodo__play_music to play a song, artist, album, or playlist.\n"
+        "- Use apertonodo__play_music to play a song, artist, album, playlist, or similar artists "
+        '(use kind="similar" when the user asks for music similar to an artist, radio, or mix).\n'
         "- Use apertonodo__play_favorites for generic requests like 'play music', 'play my favorites', "
         "or 'play Apertonodo' without a specific track.\n"
         "- Use apertonodo__play_podcast for podcasts, apertonodo__play_audiobook for audiobooks, "
-        "and apertonodo__queue_control for next/previous track, shuffle, or clearing the queue."
+        "and apertonodo__queue_control for next/previous track, shuffle, clearing the queue, "
+        'or liking/unliking the current track (action="like" / action="unlike").'
         f"{account_hint}"
     )
 

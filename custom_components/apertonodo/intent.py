@@ -26,6 +26,7 @@ from .services import (
     async_play_playlist_action,
     async_play_podcast_action,
     async_play_search_query,
+    async_play_similar_query,
     resolve_target_player,
 )
 
@@ -122,7 +123,7 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
     )
     slot_schema = {
         vol.Required("query"): str,
-        vol.Optional("kind"): vol.In(["search", "artist", "album", "playlist"]),
+        vol.Optional("kind"): vol.In(["search", "artist", "similar", "album", "playlist"]),
         vol.Optional("target_player"): str,
         vol.Optional("area"): str,
         vol.Optional("shuffle"): bool,
@@ -141,6 +142,14 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
             target = _resolve_player_by_name_or_area(intent_obj.hass, name=target_name, area=area_name, lang=lang)
             if kind == "artist":
                 item = await async_play_artist_query(
+                    intent_obj.hass,
+                    query=query,
+                    target_player=target,
+                    shuffle=shuffle,
+                    context=intent_obj.context,
+                )
+            elif kind == "similar":
+                item = await async_play_similar_query(
                     intent_obj.hass,
                     query=query,
                     target_player=target,
@@ -272,9 +281,11 @@ class ApertonodoQueueControlIntent(_BaseApertonodoIntentHandler):
     """Control an active Apertonodo playback queue (next, previous, shuffle, clear)."""
 
     intent_type = INTENT_QUEUE_CONTROL
-    description = "Control active Apertonodo queue: next track, previous track, shuffle, or clear."
+    description = (
+        "Control active Apertonodo queue: next track, previous track, shuffle, clear, or like/unlike current track."
+    )
     slot_schema = {
-        vol.Required("action"): vol.In(["next", "previous", "shuffle", "clear"]),
+        vol.Required("action"): vol.In(["next", "previous", "shuffle", "clear", "like", "unlike"]),
         vol.Optional("target_player"): str,
         vol.Optional("area"): str,
     }
@@ -314,11 +325,25 @@ class ApertonodoQueueControlIntent(_BaseApertonodoIntentHandler):
                     target, True, context=intent_obj.context, only_entry_id=entry.entry_id
                 )
                 msg = "Перемешал очередь." if _is_ru(lang) else "Queue shuffled."
-            else:
+            elif action == "like":
+                item = await runtime.queue_manager.async_set_current_favorite(
+                    target, liked=True, context=intent_obj.context, only_entry_id=entry.entry_id
+                )
+                label = f"{item.artist} — {item.title}" if item.artist else item.title
+                msg = f"Добавил {label} в избранное." if _is_ru(lang) else f"Added {label} to Favorites."
+            elif action == "unlike":
+                item = await runtime.queue_manager.async_set_current_favorite(
+                    target, liked=False, context=intent_obj.context, only_entry_id=entry.entry_id
+                )
+                label = f"{item.artist} — {item.title}" if item.artist else item.title
+                msg = f"Убрал {label} из избранного." if _is_ru(lang) else f"Removed {label} from Favorites."
+            elif action == "clear":
                 await runtime.queue_manager.async_clear(
                     target, context=intent_obj.context, only_entry_id=entry.entry_id
                 )
                 msg = "Очередь очищена." if _is_ru(lang) else "Queue cleared."
+            else:
+                raise HomeAssistantError(f"Unsupported queue action: {action}")
         except Unauthorized:
             return self._reply(
                 intent_obj,

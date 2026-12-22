@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import random
 import re
 from typing import Any
 
@@ -19,6 +21,7 @@ from .const import (
     AUTO_CONTINUE_ARTIST,
     AUTO_CONTINUE_CHOICES,
     AUTO_CONTINUE_MIX,
+    AUTO_CONTINUE_OFF,
     CONF_AUTO_CONTINUE,
     CONF_DEFAULT_PLAYER,
     CONF_WRAPPED_PLAYERS,
@@ -32,6 +35,7 @@ from .const import (
     SERVICE_PLAY_PODCAST,
     SERVICE_PLAY_SEARCH,
     SERVICE_PREVIOUS_TRACK,
+    SERVICE_SET_CURRENT_FAVORITE,
     SERVICE_SHUFFLE_QUEUE,
     SERVICE_TRANSFER_PLAYBACK,
 )
@@ -47,6 +51,7 @@ ATTR_PLAYLIST_ID = "playlist_id"
 ATTR_ALBUM_ID = "album_id"
 ATTR_BOOK_ID = "book_id"
 ATTR_SHUFFLE = "shuffle"
+ATTR_LIKED = "liked"
 
 _SEARCH_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _BRACKET_SEGMENT_RE = re.compile(r"[\(\[]([^\)\]]+)[\)\]]")
@@ -58,6 +63,25 @@ _COVER_MARKER_RE = re.compile(
     r")",
     re.UNICODE,
 )
+_LIVE_MARKER_RE = re.compile(
+    r"\b(?:live|concert|unplugged|bootleg|концерт\w*|вживую|лайв\w*)\b",
+    re.UNICODE | re.IGNORECASE,
+)
+
+
+def _prefer_studio_tracks(query: str, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep relative order while moving live/concert recordings after studio versions unless requested."""
+    if _LIVE_MARKER_RE.search(_norm_search_text(query)):
+        return tracks
+    studio: list[dict[str, Any]] = []
+    live: list[dict[str, Any]] = []
+    for t in tracks:
+        meta = f"{t.get('title') or ''} {t.get('album') or t.get('album_title') or ''}"
+        if _LIVE_MARKER_RE.search(meta):
+            live.append(t)
+        else:
+            studio.append(t)
+    return studio + live
 
 
 def unwrap_target_player(hass: HomeAssistant, entity_id: str) -> str:
@@ -125,11 +149,13 @@ def _rank_search_tracks(query: str, tracks: list[dict[str, Any]]) -> list[dict[s
     if not q_tokens:
         q_tokens = list(dict.fromkeys(raw_tokens))
     wants_cover = bool(_COVER_MARKER_RE.search(q_norm))
+    wants_live = bool(_LIVE_MARKER_RE.search(q_norm))
 
-    def _score(idx_track: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int, int, int, int]:
+    def _score(idx_track: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int, int, int, int, int]:
         idx, track = idx_track
         title = _norm_search_text(str(track.get("title") or "")).strip()
         artist = _norm_search_text(str(track.get("artist") or track.get("artist_name") or "")).strip()
+        album = _norm_search_text(str(track.get("album") or track.get("album_title") or "")).strip()
         a_tokens = set(_SEARCH_TOKEN_RE.findall(artist))
         t_tokens = set(_SEARCH_TOKEN_RE.findall(title))
         artist_hits = sum(1 for tok in q_tokens if tok in a_tokens)
@@ -147,11 +173,12 @@ def _rank_search_tracks(query: str, tracks: list[dict[str, Any]]) -> list[dict[s
                         is_cover = 1
                         break
 
+        is_live = 1 if (not wants_live and bool(_LIVE_MARKER_RE.search(f"{title} {album}"))) else 0
         has_artist = 1 if artist_hits > 0 else 0
         both_hit = 1 if (artist_hits > 0 and title_hits > 0) else 0
         exact_match = 1 if (q_norm and (artist == q_norm or title == q_norm)) else 0
         clean_title = 1 if ("(" not in title and "[" not in title) else 0
-        return (-is_cover, has_artist, both_hit, exact_match, artist_hits + title_hits, clean_title, -idx)
+        return (-is_cover, has_artist, both_hit, exact_match, artist_hits + title_hits, -is_live, clean_title, -idx)
 
     return [track for _, track in sorted(enumerate(tracks), key=_score, reverse=True)]
 
@@ -168,16 +195,20 @@ async def async_play_search_query(
     """Search Apertonodo catalog and start managed queue playback."""
     entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
     target = resolve_target_player(hass, entry, target_player)
+    req_gen = runtime.queue_manager.begin_play_request(target)
     try:
         res = await runtime.client.search(query, limit=20)
+        tracks = _rank_search_tracks(query, [t for t in (res.get("tracks") or []) if t.get("id")])
+        if not tracks:
+            artists = res.get("artists") or []
+            if artists and artists[0].get("name"):
+                tracks = _prefer_studio_tracks(
+                    query, await runtime.client.artist_songs(name=str(artists[0]["name"]), limit=30)
+                )
     except ApertonodoError as err:
         raise HomeAssistantError(f"Apertonodo search failed: {err}") from err
-
-    tracks = _rank_search_tracks(query, [t for t in (res.get("tracks") or []) if t.get("id")])
-    if not tracks:
-        artists = res.get("artists") or []
-        if artists and artists[0].get("name"):
-            tracks = await runtime.client.artist_songs(name=str(artists[0]["name"]), limit=30)
+    if not runtime.queue_manager.is_play_request_current(target, req_gen):
+        raise HomeAssistantError("Playback cancelled")
     if not tracks:
         raise HomeAssistantError(f"Nothing found in Apertonodo for '{query}'")
 
@@ -185,7 +216,25 @@ async def async_play_search_query(
     raw_ac = str(entry.options.get(CONF_AUTO_CONTINUE) or AUTO_CONTINUE_MIX)
     ac_mode = raw_ac if raw_ac in AUTO_CONTINUE_CHOICES else AUTO_CONTINUE_MIX
     seed_artist = items[0].artist if items and items[0].artist else None
-    play_list = [items[0]] if (ac_mode in (AUTO_CONTINUE_MIX, AUTO_CONTINUE_ARTIST) and seed_artist) else items
+    if ac_mode in (AUTO_CONTINUE_MIX, AUTO_CONTINUE_ARTIST) and seed_artist:
+        # Keep an immediate local buffer of up to 8 unique studio-ranked tracks so playback
+        # never stops after 1 track if background auto-mix replenish fails or returns empty.
+        seen_keys: set[str] = set()
+        buffered: list[QueueItem] = []
+        seed_cf = _norm_search_text(seed_artist)
+        for it in items:
+            key = f"{_norm_search_text(it.artist)}::{_norm_search_text(it.title)}"
+            if key in seen_keys:
+                continue
+            if buffered and _norm_search_text(it.artist) != seed_cf:
+                continue
+            seen_keys.add(key)
+            buffered.append(it)
+            if len(buffered) >= 8:
+                break
+        play_list = buffered or [items[0]]
+    else:
+        play_list = items
     return await runtime.queue_manager.async_play_items(
         entry.entry_id,
         target,
@@ -194,6 +243,7 @@ async def async_play_search_query(
         context=context,
         auto_continue_mode=ac_mode,
         seed_artist=seed_artist,
+        expected_request_gen=req_gen,
     )
 
 
@@ -209,6 +259,7 @@ async def async_play_artist_query(
     """Play top songs for a named artist."""
     entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
     target = resolve_target_player(hass, entry, target_player)
+    req_gen = runtime.queue_manager.begin_play_request(target)
     try:
         tracks = await runtime.client.artist_songs(name=query, limit=30)
         if not tracks:
@@ -218,11 +269,152 @@ async def async_play_artist_query(
                 tracks = await runtime.client.artist_songs(name=str(artists[0]["name"]), limit=30)
     except ApertonodoError as err:
         raise HomeAssistantError(f"Failed to load artist '{query}': {err}") from err
+    if not runtime.queue_manager.is_play_request_current(target, req_gen):
+        raise HomeAssistantError("Playback cancelled")
 
+    tracks = _prefer_studio_tracks(query, tracks)
     items = [_track_to_item(t) for t in tracks if t.get("id")]
     if not items:
         raise HomeAssistantError(f"No playable songs found for artist '{query}'")
-    return await runtime.queue_manager.async_play_items(entry.entry_id, target, items, shuffle=shuffle, context=context)
+    raw_ac = str(entry.options.get(CONF_AUTO_CONTINUE) or AUTO_CONTINUE_MIX)
+    ac_mode = AUTO_CONTINUE_ARTIST if raw_ac != AUTO_CONTINUE_OFF else AUTO_CONTINUE_OFF
+    seed_artist = items[0].artist if items[0].artist else query
+    return await runtime.queue_manager.async_play_items(
+        entry.entry_id,
+        target,
+        items,
+        shuffle=shuffle,
+        context=context,
+        auto_continue_mode=ac_mode,
+        seed_artist=seed_artist,
+        expected_request_gen=req_gen,
+    )
+
+
+def _select_fast_similar_tracks(
+    query: str,
+    raw_tracks: list[dict[str, Any]],
+    *,
+    limit: int = 2,
+) -> list[QueueItem]:
+    """Pick top popular studio tracks from a similar artist (preserving Last.fm order and preferring playable)."""
+    studio_ordered = _prefer_studio_tracks(query, [t for t in raw_tracks if t.get("id")])
+    playable_first = [t for t in studio_ordered if t.get("playable") is not False] + [
+        t for t in studio_ordered if t.get("playable") is False
+    ]
+    seen_ids: set[str] = set()
+    seen_keys: set[str] = set()
+    selected: list[QueueItem] = []
+    for t in playable_first:
+        tid = str(t.get("id") or "")
+        if not tid or tid in seen_ids:
+            continue
+        it = _track_to_item(t)
+        key = f"{_norm_search_text(it.artist)}::{_norm_search_text(it.title)}"
+        if key in seen_keys:
+            continue
+        seen_ids.add(tid)
+        seen_keys.add(key)
+        selected.append(it)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+async def async_play_similar_query(
+    hass: HomeAssistant,
+    *,
+    query: str,
+    target_player: str | None = None,
+    entry_id: str | None = None,
+    shuffle: bool = False,
+    context: Context | None = None,
+) -> QueueItem:
+    """Play popular studio tracks from artists similar to the requested artist with fast parallel start."""
+    entry, runtime = resolve_entry(hass, entry_id=entry_id, context=context)
+    target = resolve_target_player(hass, entry, target_player)
+    req_gen = runtime.queue_manager.begin_play_request(target)
+    seed_name = query.strip()
+    art_data: dict[str, Any] = {}
+    items: list[QueueItem] = []
+    try:
+        art_data = await runtime.client.artist(name=seed_name)
+        if not runtime.queue_manager.is_play_request_current(target, req_gen):
+            raise HomeAssistantError("Playback cancelled")
+        if not art_data.get("similar") and not art_data.get("top_tracks"):
+            res = await runtime.client.search(seed_name, limit=10)
+            artists = res.get("artists") or []
+            resolved_name = str(artists[0].get("name") or "").strip() if artists else ""
+            if not resolved_name:
+                search_tracks = _rank_search_tracks(seed_name, [t for t in (res.get("tracks") or []) if t.get("id")])
+                if search_tracks:
+                    resolved_name = str(
+                        search_tracks[0].get("artist") or search_tracks[0].get("artist_name") or ""
+                    ).strip()
+            if resolved_name and _norm_search_text(resolved_name) != _norm_search_text(seed_name):
+                seed_name = resolved_name
+                art_data = await runtime.client.artist(name=seed_name)
+                if not runtime.queue_manager.is_play_request_current(target, req_gen):
+                    raise HomeAssistantError("Playback cancelled")
+
+        # Race up to 3 top similar artists in parallel via as_completed: start playback as soon as the
+        # FIRST artist returns popular studio hits, while QueueManager's background mix_task queues more.
+        seed_cf = _norm_search_text(seed_name)
+        candidates = [
+            str(sim.get("name") or "").strip()
+            for sim in (art_data.get("similar") or [])
+            if str(sim.get("name") or "").strip() and _norm_search_text(str(sim.get("name") or "")) != seed_cf
+        ]
+        top_pool = candidates[:6]
+        random.shuffle(top_pool)
+        chosen_similar = top_pool[:3]
+
+        if chosen_similar:
+            tasks = [
+                asyncio.create_task(runtime.client.artist_songs(name=sim_name, limit=8)) for sim_name in chosen_similar
+            ]
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    if not runtime.queue_manager.is_play_request_current(target, req_gen):
+                        raise HomeAssistantError("Playback cancelled")
+                    try:
+                        sim_songs = await fut
+                    except ApertonodoError:
+                        continue
+                    picked = _select_fast_similar_tracks(query, sim_songs, limit=2)
+                    if picked:
+                        items = picked
+                        break
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        if not items:
+            fallback = list(art_data.get("top_tracks") or [])
+            if not fallback:
+                fallback = await runtime.client.artist_songs(name=seed_name, limit=15)
+            items = _select_fast_similar_tracks(query, fallback, limit=5)
+    except ApertonodoError as err:
+        raise HomeAssistantError(f"Failed to load music similar to '{query}': {err}") from err
+
+    if not runtime.queue_manager.is_play_request_current(target, req_gen):
+        raise HomeAssistantError("Playback cancelled")
+    if not items:
+        raise HomeAssistantError(f"No similar music found for '{query}'")
+
+    return await runtime.queue_manager.async_play_items(
+        entry.entry_id,
+        target,
+        items,
+        shuffle=shuffle,
+        preserve_order=not shuffle,
+        context=context,
+        auto_continue_mode=AUTO_CONTINUE_MIX,
+        seed_artist=seed_name,
+        expected_request_gen=req_gen,
+    )
 
 
 async def async_play_album_action(
@@ -649,6 +841,15 @@ def async_register_services(hass: HomeAssistant) -> None:
         target, entry_id, runtime = _queue_control_target(hass, call)
         await runtime.queue_manager.async_clear(target, context=call.context, only_entry_id=entry_id)
 
+    async def _handle_set_current_favorite(call: ServiceCall) -> None:
+        target, entry_id, runtime = _queue_control_target(hass, call)
+        await runtime.queue_manager.async_set_current_favorite(
+            target,
+            liked=bool(call.data.get(ATTR_LIKED, True)),
+            context=call.context,
+            only_entry_id=entry_id,
+        )
+
     async def _handle_transfer(call: ServiceCall) -> None:
         target = unwrap_target_player(hass, str(call.data[ATTR_TARGET_PLAYER]))
         raw_source = call.data.get(ATTR_SOURCE_PLAYER)
@@ -753,6 +954,12 @@ def async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_CLEAR_QUEUE, _handle_clear, schema=vol.Schema(base_fields))
     hass.services.async_register(
         DOMAIN,
+        SERVICE_SET_CURRENT_FAVORITE,
+        _handle_set_current_favorite,
+        schema=vol.Schema({vol.Optional(ATTR_LIKED, default=True): cv.boolean, **base_fields}),
+    )
+    hass.services.async_register(
+        DOMAIN,
         SERVICE_TRANSFER_PLAYBACK,
         _handle_transfer,
         schema=vol.Schema(
@@ -779,6 +986,7 @@ def async_unregister_services(hass: HomeAssistant) -> None:
         SERVICE_PREVIOUS_TRACK,
         SERVICE_SHUFFLE_QUEUE,
         SERVICE_CLEAR_QUEUE,
+        SERVICE_SET_CURRENT_FAVORITE,
         SERVICE_TRANSFER_PLAYBACK,
     ):
         if hass.services.has_service(DOMAIN, svc):
