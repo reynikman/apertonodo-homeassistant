@@ -46,6 +46,18 @@ AUTO_CONTINUE_MIX: Final = "mix"
 AUTO_CONTINUE_ARTIST: Final = "artist"
 AUTO_CONTINUE_OFF: Final = "off"
 AUTO_CONTINUE_CHOICES: Final = (AUTO_CONTINUE_MIX, AUTO_CONTINUE_ARTIST, AUTO_CONTINUE_OFF)
+AUTO_CONTINUE_CASCADE_ARTIST_LIMIT: Final = 3
+RESUME_POSITION_MAX_AGE_S: Final = 7200.0  # 2 hours (Yandex/Alexa-like position resume window for music)
+
+REPEAT_OFF: Final = "off"
+REPEAT_ONE: Final = "one"
+REPEAT_ALL: Final = "all"
+REPEAT_MODES: Final = (REPEAT_OFF, REPEAT_ONE, REPEAT_ALL)
+
+ENQUEUE_REPLACE: Final = "replace"
+ENQUEUE_NEXT: Final = "next"
+ENQUEUE_ADD: Final = "add"
+ENQUEUE_MODES: Final = (ENQUEUE_REPLACE, ENQUEUE_NEXT, ENQUEUE_ADD)
 
 # Apertonodo API headers
 API_KEY_HEADER: Final = "x-apertonodo-key"
@@ -72,8 +84,17 @@ MAX_ARTWORK_BYTES: Final = 5 * 1024 * 1024  # 5 MiB
 STREAM_CHUNK_SIZE: Final = 64 * 1024  # 64 KiB
 STREAM_CONNECT_TIMEOUT: Final = 10.0
 STREAM_READ_TIMEOUT: Final = 30.0
+STREAM_FIRST_BYTE_TIMEOUT: Final = 12.0
+STREAM_CHUNK_READ_TIMEOUT: Final = 12.0
+STREAM_STALL_WINDOW_S: Final = 12.0
+STREAM_MIN_BPS_LOSSLESS: Final = 45 * 1024  # 45 KB/s (~360 kbps) for FLAC/WAV
+STREAM_MIN_BPS_LOSSY: Final = 14 * 1024  # 14 KB/s (~112 kbps) for MP3/AAC/M4A
+STREAM_MIN_BPS_OPUS: Final = 6 * 1024  # 6 KB/s (~48 kbps) for Opus/OGG
 API_TIMEOUT: Final = 20.0
 PLAYBACK_TIMEOUT: Final = 35.0
+PLAYBACK_INTERACTIVE_TIMEOUT: Final = 12.0
+PLAYBACK_LAST_ITEM_TIMEOUT: Final = 22.0
+RESOLVE_TOTAL_BUDGET_S: Final = 25.0
 DEFAULT_STREAM_GRANT_TTL: Final = 3600  # 1 hour
 MAX_STREAM_GRANT_TTL: Final = 6 * 3600  # 6 hours
 ARTWORK_GRANT_TTL: Final = 24 * 3600  # 24 hours
@@ -103,12 +124,18 @@ SERVICE_SHUFFLE_QUEUE: Final = "shuffle_queue"
 SERVICE_CLEAR_QUEUE: Final = "clear_queue"
 SERVICE_SET_CURRENT_FAVORITE: Final = "set_current_favorite"
 SERVICE_TRANSFER_PLAYBACK: Final = "transfer_playback"
+SERVICE_RESUME_PLAYBACK: Final = "resume_playback"
+SERVICE_SEEK: Final = "seek"
+SERVICE_SET_REPEAT: Final = "set_repeat"
+SERVICE_GET_NOW_PLAYING: Final = "get_now_playing"
 
 # Intents
 INTENT_PLAY_MUSIC: Final = "ApertonodoPlayMusic"
 INTENT_PLAY_PODCAST: Final = "ApertonodoPlayPodcast"
 INTENT_PLAY_AUDIOBOOK: Final = "ApertonodoPlayAudiobook"
 INTENT_QUEUE_CONTROL: Final = "ApertonodoQueueControl"
+INTENT_SEEK: Final = "ApertonodoSeek"
+INTENT_NOW_PLAYING: Final = "ApertonodoNowPlaying"
 
 # Events / Dispatcher signals
 SIGNAL_QUEUE_UPDATED: Final = f"{DOMAIN}_queue_updated"

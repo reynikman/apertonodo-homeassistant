@@ -120,6 +120,14 @@
           "name": "Query",
           "description": "Track, artist, or keyword to search."
         },
+        "artist": {
+          "name": "Artist",
+          "description": "Optional artist name for structured search."
+        },
+        "title": {
+          "name": "Song title",
+          "description": "Optional song title for structured search."
+        },
         "target_player": {
           "name": "Target media player",
           "description": "Target media_player entity (uses configured default player if omitted)."
@@ -131,6 +139,10 @@
         "entry_id": {
           "name": "Account entry ID",
           "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        },
+        "enqueue": {
+          "name": "Queue mode",
+          "description": "replace (play now), next (play right after current track), or add (append to end of queue)."
         }
       }
     },
@@ -153,6 +165,10 @@
         "entry_id": {
           "name": "Account entry ID",
           "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        },
+        "enqueue": {
+          "name": "Queue mode",
+          "description": "replace (play now), next (play right after current track), or add (append to end of queue)."
         }
       }
     },
@@ -179,6 +195,10 @@
         "entry_id": {
           "name": "Account entry ID",
           "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        },
+        "enqueue": {
+          "name": "Queue mode",
+          "description": "replace (play now), next (play right after current track), or add (append to end of queue)."
         }
       }
     },
@@ -205,6 +225,10 @@
         "entry_id": {
           "name": "Account entry ID",
           "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        },
+        "enqueue": {
+          "name": "Queue mode",
+          "description": "replace (play now), next (play right after current track), or add (append to end of queue)."
         }
       }
     },
@@ -305,6 +329,14 @@
         "entry_id": {
           "name": "Account entry ID",
           "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        },
+        "stop_if_active": {
+          "name": "Stop active playback",
+          "description": "Also stop media player transport if Apertonodo currently owns active playback on the target player."
+        },
+        "expected_session_id": {
+          "name": "Expected session ID",
+          "description": "Only clear (and optionally stop) if the active queue session_id matches this value."
         }
       }
     },
@@ -338,6 +370,10 @@
           "name": "Source media player",
           "description": "Optional source media_player entity (auto-detects the active Apertonodo player if omitted)."
         },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when falling back to resume_playback."
+        },
         "wake_remote": {
           "name": "Wake remote entity",
           "description": "Optional remote entity to turn on before transferring if the target player is off or unavailable."
@@ -345,6 +381,94 @@
         "wake_mac": {
           "name": "Wake-on-LAN MAC address",
           "description": "Optional MAC address to send a Wake-on-LAN magic packet before transferring."
+        },
+        "wake_broadcast": {
+          "name": "Wake-on-LAN broadcast address",
+          "description": "Optional directed subnet broadcast IPv4 address (e.g. 192.168.1.255) for Wake-on-LAN."
+        },
+        "fallback_to_resume": {
+          "name": "Fallback to resume",
+          "description": "When enabled and no other active Apertonodo player is found, resume playback on the target player instead of raising an error."
+        }
+      }
+    },
+    "resume_playback": {
+      "name": "Resume playback",
+      "description": "Resume paused Apertonodo playback or restore the last stopped track/queue (from saved position within 2 hours, or from start / server history).",
+      "fields": {
+        "target_player": {
+          "name": "Target media player",
+          "description": "Optional target media_player entity (uses active room player or configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        },
+        "wake_remote": {
+          "name": "Wake remote entity",
+          "description": "Optional remote entity (e.g. remote.tv_gostinaia) to turn on before resuming."
+        },
+        "wake_mac": {
+          "name": "Wake-on-LAN MAC address",
+          "description": "Optional MAC address to wake the target device via Wake-on-LAN."
+        },
+        "wake_broadcast": {
+          "name": "Wake-on-LAN broadcast address",
+          "description": "Optional directed subnet broadcast IPv4 address (e.g. 192.168.1.255) for Wake-on-LAN."
+        }
+      }
+    },
+    "seek": {
+      "name": "Seek playback",
+      "description": "Seek forward/backward by offset_seconds or jump to position_seconds on native or Pulsar players.",
+      "fields": {
+        "offset_seconds": {
+          "name": "Offset (seconds)",
+          "description": "Relative seek in seconds (+30 forward, -15 backward)."
+        },
+        "position_seconds": {
+          "name": "Position (seconds)",
+          "description": "Absolute target position in seconds (0 = start of track)."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "set_repeat": {
+      "name": "Set repeat mode",
+      "description": "Set repeat mode (off, one, all) for an active Apertonodo music queue.",
+      "fields": {
+        "repeat": {
+          "name": "Repeat mode",
+          "description": "off, one (repeat current track), or all (repeat queue)."
+        },
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
+        }
+      }
+    },
+    "get_now_playing": {
+      "name": "Get now playing",
+      "description": "Return current track/podcast/audiobook metadata, position, remaining time, repeat/shuffle, and up-next item.",
+      "fields": {
+        "target_player": {
+          "name": "Target media player",
+          "description": "Target media_player entity (uses configured default player if omitted)."
+        },
+        "entry_id": {
+          "name": "Account entry ID",
+          "description": "Optional Apertonodo config entry ID when multiple accounts exist."
         }
       }
     }

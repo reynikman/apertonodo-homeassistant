@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 import probatio as p
@@ -25,12 +26,22 @@ from .acl import (
     normalize_voice_alias,
     resolve_entry,
 )
-from .const import CONF_USERNAME, DOMAIN
+from .const import (
+    CONF_USERNAME,
+    DOMAIN,
+    ENQUEUE_ADD,
+    ENQUEUE_NEXT,
+    ENQUEUE_REPLACE,
+    REPEAT_ALL,
+    REPEAT_OFF,
+    REPEAT_ONE,
+)
 from .intent import _resolve_player_by_name_or_area
 from .services import (
     async_play_album_action,
     async_play_artist_query,
     async_play_audiobook_action,
+    async_play_genre_query,
     async_play_playlist_action,
     async_play_podcast_action,
     async_play_search_query,
@@ -70,6 +81,13 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "podcast_failed": "Could not find or start the requested podcast.",
         "audiobook_failed": "Could not find or start the requested audiobook.",
         "queue_failed": "Could not update the Apertonodo playback queue.",
+        "same_device": "Playback is already on this media player; no transfer needed.",
+        "no_active_playback": "No active Apertonodo playback found to transfer.",
+        "target_unavailable": "Target media player is currently unavailable.",
+        "replenish_unavailable": "Could not load the next track right now; current playback was kept.",
+        "queue_exhausted": "No more continuation tracks were found.",
+        "playback_interrupted": "Playback changed or stopped before the next track could start.",
+        "no_resume_history": "No recent Apertonodo playback was found to resume.",
     },
     "ru": {
         "denied": "Нет доступа к этому профилю Apertonodo.",
@@ -84,6 +102,13 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "podcast_failed": "Не удалось найти или запустить подкаст.",
         "audiobook_failed": "Не удалось найти или запустить аудиокнигу.",
         "queue_failed": "Не удалось изменить очередь воспроизведения Apertonodo.",
+        "same_device": "Музыка уже играет на этом плеере — перенос не требуется.",
+        "no_active_playback": "Сейчас нет активного воспроизведения Apertonodo для переноса.",
+        "target_unavailable": "Целевой медиаплеер сейчас недоступен.",
+        "replenish_unavailable": "Не удалось загрузить следующий трек прямо сейчас; текущая музыка сохранена.",
+        "queue_exhausted": "Больше подходящих треков для продолжения не нашлось.",
+        "playback_interrupted": "Воспроизведение уже изменилось или было остановлено до переключения трека.",
+        "no_resume_history": "В истории Apertonodo пока нет последней песни для продолжения.",
     },
 }
 
@@ -106,6 +131,18 @@ def _format_ha_error(err: HomeAssistantError, language: str | None, fallback_key
         return _msg(language, "account_multiple")
     if "No accessible Apertonodo account" in text:
         return _msg(language, "denied")
+    if "belong to the same device" in text:
+        return _msg(language, "same_device")
+    if "No active Apertonodo playback" in text:
+        return _msg(language, "no_active_playback")
+    if "is unavailable" in text:
+        return _msg(language, "target_unavailable")
+    if "Could not load next track" in text:
+        return _msg(language, "replenish_unavailable")
+    if "Playback interrupted" in text:
+        return _msg(language, "playback_interrupted")
+    if "No recent Apertonodo playback" in text:
+        return _msg(language, "no_resume_history")
     return _msg(language, fallback_key)
 
 
@@ -196,7 +233,10 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
 
     name = "apertonodo__play_music"
     title = "Play music in Apertonodo"
-    description = "Search and play a song, artist, album, or playlist in Apertonodo from the active accessible account."
+    description = (
+        "Search and play a song, artist, album, or playlist in Apertonodo from the active accessible account. "
+        "Call at most ONCE per user request; never call repeatedly in a loop."
+    )
     annotations = ToolAnnotations(
         read_only=False,
         destructive=False,
@@ -206,21 +246,38 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
 
     def __init__(self, *, allow_account_select: bool) -> None:
         schema: dict[Any, Any] = {
-            p.Required("query", description="Song title, artist, album, or playlist name"): str,
+            p.Optional(
+                "query",
+                description="Free-form song title, artist, album, or playlist name (optional if artist/title given)",
+            ): str,
+            p.Optional(
+                "artist",
+                description="Exact artist or band name without filler words (preferred when artist is known)",
+            ): str,
+            p.Optional(
+                "title",
+                description="Exact song title without filler words (preferred when song title is known)",
+            ): str,
             p.Optional(
                 "kind",
                 default="search",
                 description=(
                     "Search type: search (track/general), artist (only this artist), "
-                    "similar (similar artists / radio mix for an artist), album, or playlist"
+                    "similar (similar artists / radio mix for an artist), "
+                    "genre (music genre such as jazz, rock, classical), album, or playlist"
                 ),
-            ): p.In(["search", "artist", "similar", "album", "playlist"]),
+            ): p.In(["search", "artist", "similar", "genre", "album", "playlist"]),
             p.Optional(
                 "target_player",
-                description="Optional media player name or entity_id if not using the default player",
+                description="Optional media player name or entity_id ONLY if the user explicitly named one",
             ): str,
             p.Optional("area", description="Optional room/area name if the user named a room"): str,
             p.Optional("shuffle", default=False, description="Shuffle queued tracks"): bool,
+            p.Optional(
+                "enqueue",
+                default=ENQUEUE_REPLACE,
+                description="Queue mode: replace (play now), next (after current), or add (append)",
+            ): p.In([ENQUEUE_REPLACE, ENQUEUE_NEXT, ENQUEUE_ADD]),
         }
         if allow_account_select:
             schema[
@@ -240,12 +297,16 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
         lang = llm_context.language
         args = tool_input.tool_args
         query = str(args.get("query") or "").strip()
-        if not query:
+        artist = str(args.get("artist") or "").strip() or None
+        title = str(args.get("title") or "").strip() or None
+        if not query and not artist and not title:
             return ToolResult(data={"status": "error", "message": _msg(lang, "query_required")}, error=True)
+        effective_query = query or f"{artist or ''} {title or ''}".strip()
         kind = str(args.get("kind") or "search")
         target_name = args.get("target_player")
         area_name = args.get("area")
         shuffle = bool(args.get("shuffle", False))
+        enqueue = str(args.get("enqueue") or ENQUEUE_REPLACE)
         account = args.get("account")
 
         try:
@@ -257,49 +318,66 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
                 lang=lang or "en",
             )
             ctx = llm_context.context
-            if kind == "artist":
+            if kind == "artist" or (kind == "search" and artist and not title and not query):
                 item = await async_play_artist_query(
                     hass,
-                    query=query,
+                    query=artist or effective_query,
                     target_player=target,
                     entry_id=entry.entry_id,
                     shuffle=shuffle,
+                    enqueue=enqueue,
                     context=ctx,
                 )
             elif kind == "similar":
                 item = await async_play_similar_query(
                     hass,
-                    query=query,
+                    query=artist or effective_query,
                     target_player=target,
                     entry_id=entry.entry_id,
                     shuffle=shuffle,
+                    enqueue=enqueue,
+                    context=ctx,
+                )
+            elif kind == "genre":
+                item = await async_play_genre_query(
+                    hass,
+                    query=effective_query,
+                    target_player=target,
+                    entry_id=entry.entry_id,
+                    shuffle=shuffle,
+                    enqueue=enqueue,
                     context=ctx,
                 )
             elif kind == "album":
                 item = await async_play_album_action(
                     hass,
-                    query=query,
+                    query=effective_query,
                     target_player=target,
                     entry_id=entry.entry_id,
                     shuffle=shuffle,
+                    enqueue=enqueue,
                     context=ctx,
                 )
             elif kind == "playlist":
                 item = await async_play_playlist_action(
                     hass,
-                    query=query,
+                    query=effective_query,
                     target_player=target,
                     entry_id=entry.entry_id,
                     shuffle=shuffle,
+                    enqueue=enqueue,
                     context=ctx,
                 )
             else:
                 item = await async_play_search_query(
                     hass,
                     query=query,
+                    artist=artist,
+                    title=title,
                     target_player=target,
                     entry_id=entry.entry_id,
                     shuffle=shuffle,
+                    enqueue=enqueue,
                     context=ctx,
                 )
         except Unauthorized:
@@ -311,7 +389,8 @@ class ApertonodoPlayMusicTool(_BaseApertonodoTool):
             )
 
         label = f"{item.artist} — {item.title}" if item.artist else item.title
-        return ToolResult(data={"status": "playing", "track": label})
+        status_label = "queued" if enqueue in (ENQUEUE_NEXT, ENQUEUE_ADD) else "playing"
+        return ToolResult(data={"status": status_label, "track": label})
 
 
 class ApertonodoPlayFavoritesTool(_BaseApertonodoTool):
@@ -517,8 +596,9 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
     name = "apertonodo__queue_control"
     title = "Control Apertonodo queue"
     description = (
-        "Control the active Apertonodo playback queue: next/previous track, shuffle, clear, "
-        "or like/unlike the currently playing track (add/remove in Favorites)."
+        "Control the active Apertonodo playback queue: next/previous track, resume (resumes paused playback or "
+        "restores the last stopped track/queue), shuffle, repeat (one/all/off), clear, or like/unlike the currently "
+        "playing track (add/remove in Favorites)."
     )
     annotations = ToolAnnotations(
         read_only=False,
@@ -531,8 +611,24 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
         schema: dict[Any, Any] = {
             p.Required(
                 "action",
-                description="Queue action: next, previous, shuffle, clear, like (add to Favorites), or unlike (remove)",
-            ): p.In(["next", "previous", "shuffle", "clear", "like", "unlike"]),
+                description=(
+                    "Queue action: next, previous, resume, shuffle, repeat_one, repeat_all, repeat_off, "
+                    "clear, like (add to Favorites), or unlike (remove)"
+                ),
+            ): p.In(
+                [
+                    "next",
+                    "previous",
+                    "resume",
+                    "shuffle",
+                    "repeat_one",
+                    "repeat_all",
+                    "repeat_off",
+                    "clear",
+                    "like",
+                    "unlike",
+                ]
+            ),
             p.Optional("target_player", description="Optional media player name or entity_id"): str,
             p.Optional("area", description="Optional room/area name"): str,
         }
@@ -562,23 +658,42 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
                 area=str(args["area"]) if args.get("area") else None,
                 lang=lang or "en",
             )
-            target = resolve_target_player(hass, entry, resolved_name)
+            target = resolve_target_player(hass, entry, resolved_name, context=llm_context.context)
+            ctx = llm_context.context
+            if action == "resume":
+                item, status = await runtime.queue_manager.async_resume_playback(
+                    entry.entry_id,
+                    target,
+                    context=ctx,
+                )
+                label = f"{item.artist} — {item.title}" if item.artist else item.title
+                return ToolResult(data={"status": status, "track": label})
             existing = runtime.queue_manager.get_queue(target)
             if existing is None or not existing.active or existing.entry_id != entry.entry_id:
                 return ToolResult(
                     data={"status": "error", "message": _msg(lang, "queue_not_owned")},
                     error=True,
                 )
-            ctx = llm_context.context
             if action == "next":
                 item = await runtime.queue_manager.async_next(target, context=ctx, only_entry_id=entry.entry_id)
-                return ToolResult(data={"status": "next", "track": item.title if item else None})
+                if item is None:
+                    return ToolResult(
+                        data={"status": "exhausted", "track": None, "message": _msg(lang, "queue_exhausted")}
+                    )
+                label = f"{item.artist} — {item.title}" if item.artist else item.title
+                return ToolResult(data={"status": "next", "track": label})
             if action == "previous":
                 item = await runtime.queue_manager.async_previous(target, context=ctx, only_entry_id=entry.entry_id)
                 return ToolResult(data={"status": "previous", "track": item.title if item else None})
             if action == "shuffle":
                 await runtime.queue_manager.async_set_shuffle(target, True, context=ctx, only_entry_id=entry.entry_id)
                 return ToolResult(data={"status": "shuffled"})
+            if action in ("repeat_one", "repeat_all", "repeat_off"):
+                rep_map = {"repeat_one": REPEAT_ONE, "repeat_all": REPEAT_ALL, "repeat_off": REPEAT_OFF}
+                mode = await runtime.queue_manager.async_set_repeat(
+                    target, rep_map[action], context=ctx, only_entry_id=entry.entry_id
+                )
+                return ToolResult(data={"status": "repeat_set", "repeat": mode})
             if action == "like":
                 item = await runtime.queue_manager.async_set_current_favorite(
                     target, liked=True, context=ctx, only_entry_id=entry.entry_id
@@ -607,6 +722,233 @@ class ApertonodoQueueControlTool(_BaseApertonodoTool):
             )
 
 
+class ApertonodoSeekTool(_BaseApertonodoTool):
+    """Seek forward, backward, or to an exact position in the currently playing Apertonodo track/book/podcast."""
+
+    name = "apertonodo__seek"
+    title = "Seek in Apertonodo playback"
+    description = (
+        "Seek forward/backward by offset_seconds (positive or negative) or jump to an exact position_seconds "
+        "(use position_seconds=0 to restart the current track from the beginning)."
+    )
+    annotations = ToolAnnotations(
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    )
+
+    def __init__(self, *, allow_account_select: bool) -> None:
+        schema: dict[Any, Any] = {
+            p.Optional("offset_seconds", description="Relative seek in seconds (+30 forward, -15 backward)"): float,
+            p.Optional(
+                "position_seconds",
+                description="Absolute target position in seconds (0 = start of track)",
+            ): float,
+            p.Optional("target_player", description="Optional media player name or entity_id"): str,
+            p.Optional("area", description="Optional room/area name"): str,
+        }
+        if allow_account_select:
+            schema[p.Optional("account", description="Optional profile name or voice alias")] = str
+        self.parameters = p.Schema(schema)
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: ToolInput,
+        llm_context: LLMContext,
+    ) -> ToolResult:
+        lang = llm_context.language
+        args = tool_input.tool_args
+        try:
+            entry, runtime = _resolve_llm_entry(hass, account=args.get("account"), llm_context=llm_context)
+            resolved_name = _resolve_player_by_name_or_area(
+                hass,
+                name=str(args["target_player"]) if args.get("target_player") else None,
+                area=str(args["area"]) if args.get("area") else None,
+                lang=lang or "en",
+            )
+            target = resolve_target_player(hass, entry, resolved_name, context=llm_context.context)
+            res = await runtime.queue_manager.async_seek(
+                target,
+                offset_seconds=args.get("offset_seconds"),
+                position_seconds=args.get("position_seconds"),
+                context=llm_context.context,
+                only_entry_id=entry.entry_id,
+            )
+            return ToolResult(
+                data={
+                    "status": res.status,
+                    "position_seconds": round(res.position_ms / 1000.0, 1) if res.position_ms is not None else None,
+                    "reason": res.reason,
+                },
+                error=res.status not in ("confirmed", "unknown"),
+            )
+        except Unauthorized:
+            return ToolResult(data={"status": "denied", "message": _msg(lang, "denied")}, error=True)
+        except HomeAssistantError as err:
+            return ToolResult(
+                data={"status": "error", "message": _format_ha_error(err, lang, "queue_failed")},
+                error=True,
+            )
+
+
+class ApertonodoNowPlayingTool(_BaseApertonodoTool):
+    """Read what is currently playing, position/remaining time, repeat/shuffle, and the next track."""
+
+    name = "apertonodo__now_playing"
+    title = "Get current Apertonodo playback info"
+    description = (
+        "Read currently playing track/podcast/audiobook title, artist, album, elapsed/remaining time, "
+        "repeat/shuffle state, and what track is up next."
+    )
+    annotations = ToolAnnotations(
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    )
+
+    def __init__(self, *, allow_account_select: bool) -> None:
+        schema: dict[Any, Any] = {
+            p.Optional("target_player", description="Optional media player name or entity_id"): str,
+            p.Optional("area", description="Optional room/area name"): str,
+        }
+        if allow_account_select:
+            schema[p.Optional("account", description="Optional profile name or voice alias")] = str
+        self.parameters = p.Schema(schema)
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: ToolInput,
+        llm_context: LLMContext,
+    ) -> ToolResult:
+        lang = llm_context.language
+        args = tool_input.tool_args
+        try:
+            entry, runtime = _resolve_llm_entry(hass, account=args.get("account"), llm_context=llm_context)
+            resolved_name = _resolve_player_by_name_or_area(
+                hass,
+                name=str(args["target_player"]) if args.get("target_player") else None,
+                area=str(args["area"]) if args.get("area") else None,
+                lang=lang or "en",
+            )
+            target = resolve_target_player(hass, entry, resolved_name, context=llm_context.context)
+            snap = await runtime.queue_manager.async_get_now_playing(
+                target,
+                context=llm_context.context,
+                only_entry_id=entry.entry_id,
+            )
+            return ToolResult(data=snap)
+        except Unauthorized:
+            return ToolResult(data={"status": "denied", "message": _msg(lang, "denied")}, error=True)
+        except HomeAssistantError as err:
+            return ToolResult(
+                data={"status": "error", "message": _format_ha_error(err, lang, "queue_failed")},
+                error=True,
+            )
+
+
+class ApertonodoTransferPlaybackTool(_BaseApertonodoTool):
+    """Transfer active Apertonodo playback to another player/room preserving queue and position."""
+
+    name = "apertonodo__transfer_playback"
+    title = "Transfer Apertonodo playback"
+    description = (
+        "Move currently playing Apertonodo music/podcast/audiobook to another media player or room. "
+        "Call at most ONCE per user request; never retry in a loop if it returns an error."
+    )
+    annotations = ToolAnnotations(
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    )
+
+    def __init__(self, *, allow_account_select: bool) -> None:
+        schema: dict[Any, Any] = {
+            p.Optional("target_player", description="Destination media player name or entity_id"): str,
+            p.Optional("area", description="Destination room/area name"): str,
+            p.Optional("source_player", description="Optional source media player name or entity_id"): str,
+        }
+        if allow_account_select:
+            schema[p.Optional("account", description="Optional profile name or voice alias")] = str
+        self.parameters = p.Schema(schema)
+        self._recent_failures: dict[tuple[str, str, str, str, str, str], tuple[float, str]] = {}
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: ToolInput,
+        llm_context: LLMContext,
+    ) -> ToolResult:
+        lang = llm_context.language
+        args = tool_input.tool_args
+        fail_key = (
+            str(llm_context.context.id or ""),
+            str(llm_context.context.user_id or ""),
+            str(args.get("account") or "").strip().casefold(),
+            str(args.get("target_player") or "").strip().casefold(),
+            str(args.get("area") or "").strip().casefold(),
+            str(args.get("source_player") or "").strip().casefold(),
+        )
+        now = time.monotonic()
+        prev_fail = self._recent_failures.get(fail_key)
+        if prev_fail is not None and (now - prev_fail[0]) < 30.0:
+            return ToolResult(
+                data={"status": "error", "retryable": False, "message": prev_fail[1]},
+                error=True,
+            )
+        try:
+            entry, runtime = _resolve_llm_entry(hass, account=args.get("account"), llm_context=llm_context)
+            dest = _resolve_player_by_name_or_area(
+                hass,
+                name=str(args["target_player"]) if args.get("target_player") else None,
+                area=str(args["area"]) if args.get("area") else None,
+                lang=lang or "en",
+            )
+            target = resolve_target_player(
+                hass,
+                entry,
+                dest,
+                context=llm_context.context,
+                prefer_active_in_room=False,
+            )
+            src = (
+                _resolve_player_by_name_or_area(
+                    hass,
+                    name=str(args["source_player"]),
+                    area=None,
+                    lang=lang or "en",
+                )
+                if args.get("source_player")
+                else None
+            )
+            item = await runtime.queue_manager.async_transfer_queue(
+                target,
+                source_entity_id=src,
+                context=llm_context.context,
+            )
+            self._recent_failures.pop(fail_key, None)
+            label = f"{item.artist} — {item.title}" if item.artist else item.title
+            return ToolResult(data={"status": "transferred", "target_player": target, "track": label})
+        except Unauthorized:
+            return ToolResult(
+                data={"status": "denied", "retryable": False, "message": _msg(lang, "denied")},
+                error=True,
+            )
+        except HomeAssistantError as err:
+            msg = _format_ha_error(err, lang, "queue_failed")
+            if len(self._recent_failures) >= 64:
+                self._recent_failures.clear()
+            self._recent_failures[fail_key] = (time.monotonic(), msg)
+            return ToolResult(
+                data={"status": "error", "retryable": False, "message": msg},
+                error=True,
+            )
+
+
 def _build_static_prompt(language: str | None, *, allow_account_select: bool) -> str:
     """Return a strictly static, non-PII system prompt for Apertonodo Assist tools."""
     if _is_ru(language):
@@ -619,13 +961,26 @@ def _build_static_prompt(language: str | None, *, allow_account_select: bool) ->
         return (
             "Музыка, подкасты и аудиокниги работают через сервер Apertonodo "
             "(голосовой ввод может распознавать слово «Apertonodo» с искажениями вроде «апертонодо» / «аперто надо»):\n"
-            "- Для включения песни, исполнителя, альбома или плейлиста используй apertonodo__play_music "
-            "(если просят «похожее на <артиста>», «что-то вроде <артиста>» или «радио по <артисту>» — "
-            'передавай kind="similar" и имя артиста в query).\n'
+            "- Для включения песни, исполнителя, жанра, альбома или плейлиста используй apertonodo__play_music "
+            "(когда известны исполнитель и/или название песни, передавай их раздельно в artist и title без слов "
+            "«песня»/«группа»; если пользователь НЕ назвал плеер, оставляй target_player пустым — Apertonodo сам "
+            "продолжит на активном плеере комнаты; если просят жанр — «джаз», «рок», «классику» и т.п. — передавай "
+            'kind="genre"; если просят «похожее на <артиста>», «что-то вроде <артиста>» или «радио по <артисту>» — '
+            'передавай kind="similar" и имя артиста в artist/query). '
+            "Вызывай apertonodo__play_music НЕ БОЛЕЕ ОДНОГО РАЗА за один ответ: если трек уже запустился "
+            "(status=playing), сразу ответь пользователю и не перебивай воспроизведение повторными вызовами.\n"
             "- Для общей просьбы «включи музыку», «включи избранное» или «включи апертонодо» "
             "без конкретного трека используй apertonodo__play_favorites.\n"
-            "- Для подкастов используй apertonodo__play_podcast, для аудиокниг — apertonodo__play_audiobook, "
-            "для управления очередью и лайков (следующий/предыдущий трек, перемешать, очистить, "
+            "- Для подкастов используй apertonodo__play_podcast, для аудиокниг — apertonodo__play_audiobook.\n"
+            "- Для перемотки вперёд/назад, перехода к минуте или перезапуска трека («включи сначала») используй "
+            "apertonodo__seek; для вопросов «что сейчас играет / сколько осталось / что дальше» — "
+            "apertonodo__now_playing; для переноса музыки на другой плеер/в другую комнату — "
+            "apertonodo__transfer_playback (вызывай НЕ БОЛЕЕ ОДНОГО РАЗА; при ошибке не повторяй в цикле, "
+            "а кратко объясни причину).\n"
+            '- Для добавления в очередь («поставь следующим» / «добавь в очередь») передавай enqueue="next" или '
+            'enqueue="add" в apertonodo__play_music.\n'
+            "- Для управления очередью, повтора и лайков (следующий/предыдущий трек, перемешать, "
+            "repeat_one/repeat_all/repeat_off, очистить, "
             '«поставь лайк»/«добавь в избранное» → action="like", '
             '«убери лайк»/«удали из избранного» → action="unlike") '
             "— apertonodo__queue_control."
@@ -640,13 +995,21 @@ def _build_static_prompt(language: str | None, *, allow_account_select: bool) ->
     )
     return (
         "Music, podcasts, and audiobooks are served by Apertonodo:\n"
-        "- Use apertonodo__play_music to play a song, artist, album, playlist, or similar artists "
-        '(use kind="similar" when the user asks for music similar to an artist, radio, or mix).\n'
+        "- Use apertonodo__play_music to play a song, artist, genre, album, playlist, or similar artists "
+        '(use kind="genre" for genres like jazz/rock/classical; '
+        'use kind="similar" when the user asks for music similar to an artist, radio, or mix). '
+        "Call apertonodo__play_music AT MOST ONCE per turn: once status=playing is returned, reply to the user "
+        "immediately and never call play_music again in a loop.\n"
         "- Use apertonodo__play_favorites for generic requests like 'play music', 'play my favorites', "
         "or 'play Apertonodo' without a specific track.\n"
-        "- Use apertonodo__play_podcast for podcasts, apertonodo__play_audiobook for audiobooks, "
-        "and apertonodo__queue_control for next/previous track, shuffle, clearing the queue, "
-        'or liking/unliking the current track (action="like" / action="unlike").'
+        "- Use apertonodo__play_podcast for podcasts, apertonodo__play_audiobook for audiobooks.\n"
+        "- Use apertonodo__seek for seeking forward/backward/to timestamp or restarting from 0, "
+        "apertonodo__now_playing for what is playing / remaining time / up next, "
+        "and apertonodo__transfer_playback to move playback to another player/room.\n"
+        '- Use enqueue="next" or enqueue="add" in apertonodo__play_music '
+        "to queue tracks without interrupting playback.\n"
+        "- Use apertonodo__queue_control for next/previous track, shuffle, repeat (repeat_one/repeat_all/repeat_off), "
+        'clearing the queue, or liking/unliking the current track (action="like" / action="unlike").'
         f"{account_hint}"
     )
 
@@ -671,6 +1034,9 @@ def async_get_tools(hass: HomeAssistant, llm_context: LLMContext, api_id: str) -
         ApertonodoPlayPodcastTool(allow_account_select=allow_account_select),
         ApertonodoPlayAudiobookTool(allow_account_select=allow_account_select),
         ApertonodoQueueControlTool(allow_account_select=allow_account_select),
+        ApertonodoSeekTool(allow_account_select=allow_account_select),
+        ApertonodoNowPlayingTool(allow_account_select=allow_account_select),
+        ApertonodoTransferPlaybackTool(allow_account_select=allow_account_select),
     ]
     prompt = _build_static_prompt(llm_context.language, allow_account_select=allow_account_select)
     return LLMTools(tools=tools, prompt=prompt)

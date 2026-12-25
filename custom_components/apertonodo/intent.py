@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import voluptuous as vol
-from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
+from homeassistant.components.media_player import (
+    DOMAIN as MEDIA_PLAYER_DOMAIN,
+)
+from homeassistant.components.media_player import (
+    MediaPlayerEntityFeature,
+)
+from homeassistant.const import ATTR_SUPPORTED_FEATURES
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import area_registry as ar
@@ -14,15 +20,21 @@ from homeassistant.helpers import intent
 from .acl import resolve_entry
 from .const import (
     DOMAIN,
+    INTENT_NOW_PLAYING,
     INTENT_PLAY_AUDIOBOOK,
     INTENT_PLAY_MUSIC,
     INTENT_PLAY_PODCAST,
     INTENT_QUEUE_CONTROL,
+    INTENT_SEEK,
+    REPEAT_ALL,
+    REPEAT_OFF,
+    REPEAT_ONE,
 )
 from .services import (
     async_play_album_action,
     async_play_artist_query,
     async_play_audiobook_action,
+    async_play_genre_query,
     async_play_playlist_action,
     async_play_podcast_action,
     async_play_search_query,
@@ -56,7 +68,7 @@ def _resolve_player_by_name_or_area(
             return name
         raise HomeAssistantError(f"Плеер '{name}' не найден" if _is_ru(lang) else f"Media player '{name}' not found")
 
-    candidates: list[tuple[str, str]] = []
+    candidates: list[tuple[str, str, str, str, int]] = []
     area_id_filter: str | None = None
     if area:
         area_low = area.strip().lower()
@@ -86,12 +98,29 @@ def _resolve_player_by_name_or_area(
                 aliases.update(a.lower() for a in reg_entry.aliases if isinstance(a, str))
             if name_low not in aliases and not any(name_low in al for al in aliases):
                 continue
-        candidates.append((state.entity_id, state.name))
+        platform = reg_entry.platform if reg_entry else ""
+        feat = int(state.attributes.get(ATTR_SUPPORTED_FEATURES) or 0)
+        candidates.append((state.entity_id, state.name, platform, state.state, feat))
 
     if not candidates:
         raise HomeAssistantError("Подходящий плеер не найден" if _is_ru(lang) else "No matching media player found")
     if len(candidates) > 1:
-        # Check exact name match before declaring ambiguity
+        # 1) Prefer online/available players over unavailable/unknown ghost entities.
+        avail = [c for c in candidates if c[3] not in ("unavailable", "unknown")]
+        if avail:
+            candidates = avail
+    if len(candidates) > 1:
+        # 2) Prefer players that actually support PLAY_MEDIA (excludes androidtv_remote remotes).
+        playable = [c for c in candidates if c[4] & MediaPlayerEntityFeature.PLAY_MEDIA]
+        if playable:
+            candidates = playable
+    if len(candidates) > 1:
+        # 3) Prefer native integrations (dlna_dmr, esphome, cast) over Music Assistant duplicates.
+        native = [c for c in candidates if c[2] != "music_assistant"]
+        if native:
+            candidates = native
+    if len(candidates) > 1:
+        # 4) Check exact name match before declaring ambiguity.
         if name_low:
             exact = [c for c in candidates if c[1].lower() == name_low]
             if len(exact) == 1:
@@ -122,8 +151,10 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
         "Play music from Apertonodo by search query, artist, album, or playlist on a Home Assistant media player."
     )
     slot_schema = {
-        vol.Required("query"): str,
-        vol.Optional("kind"): vol.In(["search", "artist", "similar", "album", "playlist"]),
+        vol.Optional("query"): str,
+        vol.Optional("artist"): str,
+        vol.Optional("title"): str,
+        vol.Optional("kind"): vol.In(["search", "artist", "similar", "genre", "album", "playlist"]),
         vol.Optional("target_player"): str,
         vol.Optional("area"): str,
         vol.Optional("shuffle"): bool,
@@ -131,19 +162,27 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
 
     async def async_handle(self, intent_obj: intent.Intent) -> intent.IntentResponse:
         slots = self.async_validate_slots(intent_obj.slots)
-        query = str(slots["query"]["value"]).strip()
+        query = str(slots.get("query", {}).get("value") or "").strip()
+        artist = str(slots.get("artist", {}).get("value") or "").strip() or None
+        title = str(slots.get("title", {}).get("value") or "").strip() or None
         kind = str(slots.get("kind", {}).get("value") or "search")
         target_name = slots.get("target_player", {}).get("value")
         area_name = slots.get("area", {}).get("value")
         shuffle = bool(slots.get("shuffle", {}).get("value", False))
         lang = intent_obj.language
+        if not query and not artist and not title:
+            return self._reply(
+                intent_obj,
+                "Укажите, что нужно включить." if _is_ru(lang) else "Please specify what to play.",
+            )
+        effective_query = query or f"{artist or ''} {title or ''}".strip()
 
         try:
             target = _resolve_player_by_name_or_area(intent_obj.hass, name=target_name, area=area_name, lang=lang)
-            if kind == "artist":
+            if kind == "artist" or (kind == "search" and artist and not title and not query):
                 item = await async_play_artist_query(
                     intent_obj.hass,
-                    query=query,
+                    query=artist or effective_query,
                     target_player=target,
                     shuffle=shuffle,
                     context=intent_obj.context,
@@ -151,7 +190,15 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
             elif kind == "similar":
                 item = await async_play_similar_query(
                     intent_obj.hass,
-                    query=query,
+                    query=artist or effective_query,
+                    target_player=target,
+                    shuffle=shuffle,
+                    context=intent_obj.context,
+                )
+            elif kind == "genre":
+                item = await async_play_genre_query(
+                    intent_obj.hass,
+                    query=effective_query,
                     target_player=target,
                     shuffle=shuffle,
                     context=intent_obj.context,
@@ -159,7 +206,7 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
             elif kind == "album":
                 item = await async_play_album_action(
                     intent_obj.hass,
-                    query=query,
+                    query=effective_query,
                     target_player=target,
                     shuffle=shuffle,
                     context=intent_obj.context,
@@ -167,7 +214,7 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
             elif kind == "playlist":
                 item = await async_play_playlist_action(
                     intent_obj.hass,
-                    query=query,
+                    query=effective_query,
                     target_player=target,
                     shuffle=shuffle,
                     context=intent_obj.context,
@@ -176,6 +223,8 @@ class ApertonodoPlayMusicIntent(_BaseApertonodoIntentHandler):
                 item = await async_play_search_query(
                     intent_obj.hass,
                     query=query,
+                    artist=artist,
+                    title=title,
                     target_player=target,
                     shuffle=shuffle,
                     context=intent_obj.context,
@@ -285,7 +334,9 @@ class ApertonodoQueueControlIntent(_BaseApertonodoIntentHandler):
         "Control active Apertonodo queue: next track, previous track, shuffle, clear, or like/unlike current track."
     )
     slot_schema = {
-        vol.Required("action"): vol.In(["next", "previous", "shuffle", "clear", "like", "unlike"]),
+        vol.Required("action"): vol.In(
+            ["next", "previous", "shuffle", "repeat_one", "repeat_all", "repeat_off", "clear", "like", "unlike"]
+        ),
         vol.Optional("target_player"): str,
         vol.Optional("area"): str,
     }
@@ -302,7 +353,7 @@ class ApertonodoQueueControlIntent(_BaseApertonodoIntentHandler):
             resolved_name = _resolve_player_by_name_or_area(
                 intent_obj.hass, name=target_name, area=area_name, lang=lang
             )
-            target = resolve_target_player(intent_obj.hass, entry, resolved_name)
+            target = resolve_target_player(intent_obj.hass, entry, resolved_name, context=intent_obj.context)
 
             if action == "next":
                 item = await runtime.queue_manager.async_next(
@@ -325,6 +376,17 @@ class ApertonodoQueueControlIntent(_BaseApertonodoIntentHandler):
                     target, True, context=intent_obj.context, only_entry_id=entry.entry_id
                 )
                 msg = "Перемешал очередь." if _is_ru(lang) else "Queue shuffled."
+            elif action in ("repeat_one", "repeat_all", "repeat_off"):
+                rep_map = {"repeat_one": REPEAT_ONE, "repeat_all": REPEAT_ALL, "repeat_off": REPEAT_OFF}
+                mode = await runtime.queue_manager.async_set_repeat(
+                    target, rep_map[action], context=intent_obj.context, only_entry_id=entry.entry_id
+                )
+                if mode == REPEAT_ONE:
+                    msg = "Включил повтор текущего трека." if _is_ru(lang) else "Repeat one enabled."
+                elif mode == REPEAT_ALL:
+                    msg = "Включил повтор очереди." if _is_ru(lang) else "Repeat all enabled."
+                else:
+                    msg = "Выключил повтор." if _is_ru(lang) else "Repeat disabled."
             elif action == "like":
                 item = await runtime.queue_manager.async_set_current_favorite(
                     target, liked=True, context=intent_obj.context, only_entry_id=entry.entry_id
@@ -357,6 +419,107 @@ class ApertonodoQueueControlIntent(_BaseApertonodoIntentHandler):
         return self._reply(intent_obj, msg)
 
 
+class ApertonodoSeekIntent(_BaseApertonodoIntentHandler):
+    """Seek forward, backward, or to an exact position in active Apertonodo playback."""
+
+    intent_type = INTENT_SEEK
+    description = "Seek forward/backward by offset_seconds or jump to position_seconds."
+    slot_schema = {
+        vol.Optional("offset_seconds"): vol.Coerce(float),
+        vol.Optional("position_seconds"): vol.Coerce(float),
+        vol.Optional("target_player"): str,
+        vol.Optional("area"): str,
+    }
+
+    async def async_handle(self, intent_obj: intent.Intent) -> intent.IntentResponse:
+        slots = self.async_validate_slots(intent_obj.slots)
+        offset_s = slots.get("offset_seconds", {}).get("value")
+        pos_s = slots.get("position_seconds", {}).get("value")
+        target_name = slots.get("target_player", {}).get("value")
+        area_name = slots.get("area", {}).get("value")
+        lang = intent_obj.language
+        try:
+            entry, runtime = resolve_entry(intent_obj.hass, context=intent_obj.context)
+            resolved_name = _resolve_player_by_name_or_area(
+                intent_obj.hass, name=target_name, area=area_name, lang=lang
+            )
+            target = resolve_target_player(intent_obj.hass, entry, resolved_name, context=intent_obj.context)
+            res = await runtime.queue_manager.async_seek(
+                target,
+                offset_seconds=offset_s,
+                position_seconds=pos_s,
+                context=intent_obj.context,
+                only_entry_id=entry.entry_id,
+            )
+        except Unauthorized:
+            return self._reply(
+                intent_obj,
+                "Нет доступа к этому аккаунту Apertonodo."
+                if _is_ru(lang)
+                else "You do not have access to this Apertonodo account.",
+            )
+        except HomeAssistantError as err:
+            return self._reply(intent_obj, str(err))
+
+        if res.status == "confirmed":
+            msg = "Перемотал." if _is_ru(lang) else "Seek complete."
+        elif res.status == "unsupported":
+            msg = "Этот плеер не поддерживает перемотку." if _is_ru(lang) else "This player does not support seeking."
+        elif res.reason == "out_of_range":
+            msg = "Позиция за пределами длительности трека." if _is_ru(lang) else "Target position is out of range."
+        elif res.reason == "not_seekable":
+            msg = "Этот поток нельзя перемотать." if _is_ru(lang) else "This stream is not seekable."
+        else:
+            msg = "Не удалось перемотать." if _is_ru(lang) else "Could not seek."
+        return self._reply(intent_obj, msg)
+
+
+class ApertonodoNowPlayingIntent(_BaseApertonodoIntentHandler):
+    """Report currently playing Apertonodo track/podcast/audiobook."""
+
+    intent_type = INTENT_NOW_PLAYING
+    description = "Report currently playing track, artist, and remaining time."
+    slot_schema = {
+        vol.Optional("target_player"): str,
+        vol.Optional("area"): str,
+    }
+
+    async def async_handle(self, intent_obj: intent.Intent) -> intent.IntentResponse:
+        slots = self.async_validate_slots(intent_obj.slots)
+        target_name = slots.get("target_player", {}).get("value")
+        area_name = slots.get("area", {}).get("value")
+        lang = intent_obj.language
+        try:
+            entry, runtime = resolve_entry(intent_obj.hass, context=intent_obj.context)
+            resolved_name = _resolve_player_by_name_or_area(
+                intent_obj.hass, name=target_name, area=area_name, lang=lang
+            )
+            target = resolve_target_player(intent_obj.hass, entry, resolved_name, context=intent_obj.context)
+            snap = await runtime.queue_manager.async_get_now_playing(
+                target,
+                context=intent_obj.context,
+                only_entry_id=entry.entry_id,
+            )
+        except Unauthorized:
+            return self._reply(
+                intent_obj,
+                "Нет доступа к этому аккаунту Apertonodo."
+                if _is_ru(lang)
+                else "You do not have access to this Apertonodo account.",
+            )
+        except HomeAssistantError as err:
+            return self._reply(intent_obj, str(err))
+
+        if not snap.get("active"):
+            msg = "Сейчас ничего не играет." if _is_ru(lang) else "Nothing is playing right now."
+            return self._reply(intent_obj, msg)
+        title = snap.get("title") or ""
+        artist = snap.get("artist") or ""
+        label = f"{artist} — {title}" if artist else title
+        msg = f"Сейчас играет {label}." if _is_ru(lang) else f"Now playing {label}."
+        return self._reply(intent_obj, msg)
+
+
 async def async_setup_intents(hass: HomeAssistant) -> None:
     """Register Apertonodo intent handlers once (idempotent across HA intent loader and entry setup)."""
     existing: dict[str, intent.IntentHandler] = hass.data.get(intent.DATA_KEY) or {}
@@ -365,6 +528,8 @@ async def async_setup_intents(hass: HomeAssistant) -> None:
         ApertonodoPlayPodcastIntent(),
         ApertonodoPlayAudiobookIntent(),
         ApertonodoQueueControlIntent(),
+        ApertonodoSeekIntent(),
+        ApertonodoNowPlayingIntent(),
     ):
         if isinstance(existing.get(handler.intent_type), type(handler)):
             continue

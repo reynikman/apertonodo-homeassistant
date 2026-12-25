@@ -358,7 +358,7 @@ async def test_auto_continue_options_mix_artist_off_and_deduplication(
     assert artists & {"Korn", "Deftones"}  # similar artist tracks mixed in!
     await qm.async_clear("media_player.esphome_speaker")
 
-    # 3. Mode = artist -> replenishes ONLY Slipknot tracks, never queries similar artists.
+    # 3. Mode = artist (Variant A cascade) -> first 3 tracks are Slipknot, then transitions to similar artists.
     mock_apertonodo.artist_songs_calls.clear()
     hass.config_entries.async_update_entry(
         entry,
@@ -380,9 +380,11 @@ async def test_auto_continue_options_mix_artist_off_and_deduplication(
     assert q is not None
     if q.mix_task is not None:
         await q.mix_task
-    assert len(q.items) == 5  # Duality + Psychosocial (buffered) + 3 unique Slipknot top tracks
-    assert all(it.artist == "Slipknot" for it in q.items)
-    assert not (set(mock_apertonodo.artist_songs_calls) & {"Korn", "Deftones"})
+    assert len(q.items) >= 5
+    assert [it.artist for it in q.items[:3]] == ["Slipknot", "Slipknot", "Slipknot"]
+    tail_artists = {it.artist for it in q.items[3:]}
+    assert tail_artists & {"Korn", "Deftones"}
+    assert len({it.track_id for it in q.items}) == len(q.items)
     await qm.async_clear("media_player.esphome_speaker")
 
     # 4. Mode = off -> plays full search results and does NOT call /v1/artist or spawn mix_task.
@@ -416,10 +418,12 @@ async def test_transfer_playback_direct_wol_unavailable_and_acl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """transfer_playback moves queue/position, supports WoL+remote wake, keeps source on failure, enforces ACL."""
-    # Speed up wake delays in test environment.
+    # Speed up wake & DLNA settle delays in test environment.
     monkeypatch.setattr(queue_mod, "_TRANSFER_WOL_DELAY_S", 0.01)
     monkeypatch.setattr(queue_mod, "_TRANSFER_WAKE_POLL_INTERVAL_S", 0.01)
     monkeypatch.setattr(queue_mod, "_TRANSFER_WAKE_MAX_POLLS", 5)
+    monkeypatch.setattr(queue_mod, "_DLNA_SEEK_SETTLE_S", 0.0)
+    monkeypatch.setattr(queue_mod, "_DLNA_SEEK_VERIFY_DELAY_S", 0.0)
 
     calls = register_fake_media_player(hass, "media_player.bedroom_speaker", platform="esphome")
     register_fake_media_player(
@@ -588,6 +592,7 @@ async def test_transfer_playback_direct_wol_unavailable_and_acl(
         MediaPlayerState.PLAYING,
         {
             ATTR_MEDIA_CONTENT_ID: tv_url,
+            "media_duration": 200.0,
             ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.SEEK),
         },
     )
@@ -626,8 +631,11 @@ def test_services_yaml_and_translations_parity() -> None:
     assert set(services[SERVICE_TRANSFER_PLAYBACK]["fields"]) == {
         "target_player",
         "source_player",
+        "entry_id",
         "wake_remote",
         "wake_mac",
+        "wake_broadcast",
+        "fallback_to_resume",
     }
 
     for loc_name, loc in (("strings.json", strings), ("en.json", en), ("ru.json", ru)):

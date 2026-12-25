@@ -45,7 +45,13 @@ from .const import (
     PROXY_ARTWORK_PATH_PREFIX,
     PROXY_STREAM_PATH_PREFIX,
     SAFE_ARTWORK_KINDS,
+    STREAM_CHUNK_READ_TIMEOUT,
     STREAM_CHUNK_SIZE,
+    STREAM_FIRST_BYTE_TIMEOUT,
+    STREAM_MIN_BPS_LOSSLESS,
+    STREAM_MIN_BPS_LOSSY,
+    STREAM_MIN_BPS_OPUS,
+    STREAM_STALL_WINDOW_S,
 )
 
 if TYPE_CHECKING:
@@ -62,6 +68,45 @@ _SAFE_PASSTHROUGH_HEADERS = (
     "Last-Modified",
 )
 
+_LOSSLESS_MIME_TYPES = frozenset(
+    {
+        "audio/flac",
+        "audio/x-flac",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/l16",
+        "audio/aiff",
+        "audio/x-aiff",
+    }
+)
+_OPUS_MIME_TYPES = frozenset({"audio/opus", "audio/ogg", "application/ogg"})
+
+
+def _min_bps_for_content_type(content_type: str) -> int:
+    """Return minimum healthy upstream byte rate for a stream Content-Type."""
+    if content_type in _LOSSLESS_MIME_TYPES:
+        return STREAM_MIN_BPS_LOSSLESS
+    if content_type in _OPUS_MIME_TYPES:
+        return STREAM_MIN_BPS_OPUS
+    return STREAM_MIN_BPS_LOSSY
+
+
+def _is_probe_range(range_header: str | None) -> bool:
+    """Return True for tiny closed byte-range probes (e.g. bytes=0-0, bytes=0-1023)."""
+    if not range_header:
+        return False
+    raw = range_header.strip().lower()
+    if not raw.startswith("bytes="):
+        return False
+    spec = raw.removeprefix("bytes=").split(",", 1)[0].strip()
+    if "-" not in spec:
+        return False
+    start_s, end_s = spec.split("-", 1)
+    if not start_s.isdigit() or not end_s.isdigit():
+        return False
+    start_b, end_b = int(start_s), int(end_s)
+    return end_b >= start_b and (end_b - start_b + 1) < STREAM_CHUNK_SIZE
+
 
 @dataclass
 class ProxyGrant:
@@ -76,6 +121,7 @@ class ProxyGrant:
     mime_hint: str = "audio/mpeg"
     revoked: bool = False
     failed_reason: str | None = None
+    terminal_stalled: bool = False
     bytes_sent: int = 0
     eof_mono: float | None = None
 
@@ -212,6 +258,20 @@ class ProxyGrantStore:
         grant = self._grants.get(grant_id)
         if grant is not None and grant.kind == "stream":
             grant.failed_reason = reason
+
+    def mark_stream_terminal_stalled(self, grant_id: str, reason: str = "upstream_stalled") -> None:
+        """Mark a stream grant terminally stalled so retries get HTTP 410 Gone and queue skips once."""
+        grant = self._grants.get(grant_id)
+        if grant is not None and grant.kind == "stream":
+            grant.failed_reason = reason
+            grant.terminal_stalled = True
+
+    def is_stream_terminal_stalled(self, grant_id: str | None) -> bool:
+        """Return True if a stream grant was confirmed terminally stalled."""
+        if not grant_id:
+            return False
+        grant = self._grants.get(grant_id)
+        return bool(grant is not None and grant.terminal_stalled)
 
     def get_stream_failure(self, grant_id: str | None) -> str | None:
         """Return recorded failure reason for a stream grant, if any."""
@@ -398,6 +458,9 @@ class ApertonodoStreamView(HomeAssistantView):
         if denied is not None:
             return denied
 
+        if grant.terminal_stalled:
+            return web.Response(status=410)
+
         try:
             await asyncio.wait_for(self._store.semaphore.acquire(), timeout=2.0)
         except TimeoutError:
@@ -405,17 +468,21 @@ class ApertonodoStreamView(HomeAssistantView):
 
         upstream_resp: aiohttp.ClientResponse | None = None
         prepared = False
+        is_primary_get = False
         try:
             # Re-verify grant, runtime identity, and unload status AFTER waiting on semaphore!
             fresh_grant = self._store.get_valid(grant_id, expected_kinds=frozenset({"stream"}))
             if fresh_grant is None:
                 return web.Response(status=404)
+            if fresh_grant.terminal_stalled:
+                return web.Response(status=410)
             fresh_resolved = _get_live_runtime_for_grant(hass, fresh_grant)
             if fresh_resolved is None:
                 return web.Response(status=404)
             entry, runtime = fresh_resolved
 
             range_header = request.headers.get("Range")
+            is_primary_get = method == "GET" and not _is_probe_range(range_header)
             upstream_resp = await runtime.client.open_stream(
                 fresh_grant.upstream_id,
                 method=method,
@@ -438,13 +505,20 @@ class ApertonodoStreamView(HomeAssistantView):
                 self._store.mark_stream_failed(grant_id, f"upstream_{upstream_resp.status}")
                 return web.Response(status=502)
 
-            out_headers: dict[str, str] = {"Cache-Control": "no-store"}
+            out_headers: dict[str, str] = {
+                "Cache-Control": "no-store",
+                "transferMode.dlna.org": "Streaming",
+            }
             for name in _SAFE_PASSTHROUGH_HEADERS:
                 val = upstream_resp.headers.get(name)
                 if val is not None:
                     out_headers[name] = val
             if "Content-Type" not in out_headers:
                 out_headers["Content-Type"] = fresh_grant.mime_hint
+            dlna_op = "01" if out_headers.get("Accept-Ranges", "").strip().lower() == "bytes" else "00"
+            out_headers["contentFeatures.dlna.org"] = (
+                f"DLNA.ORG_OP={dlna_op};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+            )
 
             if method == "HEAD":
                 return web.Response(status=upstream_resp.status, headers=out_headers)
@@ -453,7 +527,14 @@ class ApertonodoStreamView(HomeAssistantView):
             # empty or malformed streams fail cleanly with 502 and can be auto-skipped.
             chunk_iter = upstream_resp.content.iter_chunked(STREAM_CHUNK_SIZE)
             first_chunk = b""
-            async for chunk in chunk_iter:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(
+                        anext(chunk_iter),
+                        timeout=STREAM_FIRST_BYTE_TIMEOUT,
+                    )
+                except StopAsyncIteration:
+                    break
                 if chunk:
                     first_chunk = chunk
                     break
@@ -489,21 +570,62 @@ class ApertonodoStreamView(HomeAssistantView):
             total_bytes = len(first_chunk)
             fresh_grant.bytes_sent = total_bytes
 
-            last_t = time.monotonic()
-            async for chunk in chunk_iter:
-                now_t = time.monotonic()
-                if now_t - last_t > 3.0:
-                    _LOGGER.warning("Stream proxy upstream gap %.2fs", now_t - last_t)
+            min_bps = _min_bps_for_content_type(ct)
+            win_upstream_s = 0.0
+            win_bytes = 0
+            stalled = False
+            while True:
+                read_start = time.monotonic()
+                try:
+                    chunk = await asyncio.wait_for(
+                        anext(chunk_iter),
+                        timeout=STREAM_CHUNK_READ_TIMEOUT,
+                    )
+                except StopAsyncIteration:
+                    break
+                read_elapsed = time.monotonic() - read_start
+                if read_elapsed > 3.0:
+                    _LOGGER.warning("Stream proxy upstream gap %.2fs", read_elapsed)
                 if not chunk:
-                    last_t = now_t
+                    if is_primary_get:
+                        win_upstream_s += read_elapsed
                     continue
+                write_start = time.monotonic()
                 await stream_resp.write(chunk)
-                total_bytes += len(chunk)
+                write_elapsed = time.monotonic() - write_start
+                chunk_len = len(chunk)
+                total_bytes += chunk_len
                 fresh_grant.bytes_sent = total_bytes
-                after_t = time.monotonic()
-                if after_t - now_t > 1.0:
-                    _LOGGER.debug("Stream proxy downstream backpressure %.2fs", after_t - now_t)
-                last_t = after_t
+                if write_elapsed > 1.0:
+                    _LOGGER.debug("Stream proxy downstream backpressure %.2fs", write_elapsed)
+                    win_upstream_s = 0.0
+                    win_bytes = 0
+                    continue
+                if is_primary_get:
+                    win_upstream_s += read_elapsed
+                    win_bytes += chunk_len
+                    if win_upstream_s >= STREAM_STALL_WINDOW_S:
+                        rate_bps = win_bytes / win_upstream_s
+                        if rate_bps < min_bps:
+                            _LOGGER.warning(
+                                "Stream proxy upstream stalled (%.1f KB/s < %.1f KB/s over %.1fs, ct=%s) for grant %s",
+                                rate_bps / 1024.0,
+                                min_bps / 1024.0,
+                                win_upstream_s,
+                                ct,
+                                grant_id[:8],
+                            )
+                            self._store.mark_stream_terminal_stalled(grant_id, "upstream_stalled")
+                            stalled = True
+                            break
+                        win_upstream_s = 0.0
+                        win_bytes = 0
+
+            if stalled:
+                stream_resp.force_close()
+                if request.transport is not None:
+                    request.transport.close()
+                return stream_resp
 
             expected_len_raw = out_headers.get("Content-Length")
             if is_from_start and expected_len_raw and expected_len_raw.isdigit():
@@ -528,13 +650,29 @@ class ApertonodoStreamView(HomeAssistantView):
             fresh_grant.eof_mono = time.monotonic()
             return stream_resp
         except TimeoutError:
+            if prepared and is_primary_get:
+                _LOGGER.warning(
+                    "Stream proxy upstream chunk read timeout (>%.1fs) for grant %s",
+                    STREAM_CHUNK_READ_TIMEOUT,
+                    grant_id[:8],
+                )
+                self._store.mark_stream_terminal_stalled(grant_id, "upstream_stalled")
+                stream_resp.force_close()
+                if request.transport is not None:
+                    request.transport.close()
+                return stream_resp
             _LOGGER.warning("Stream proxy upstream read timeout")
             self._store.mark_stream_failed(grant_id, "upstream_timeout")
             if prepared:
                 return stream_resp
             return web.Response(status=504)
-        except (ConnectionResetError, aiohttp.ClientConnectionError, asyncio.CancelledError) as err:
+        except (ConnectionResetError, aiohttp.ClientConnectionError) as err:
             _LOGGER.debug("Stream proxy disconnected: %s", type(err).__name__)
+            if prepared:
+                return stream_resp
+            raise
+        except asyncio.CancelledError as err:
+            _LOGGER.debug("Stream proxy cancelled: %s", type(err).__name__)
             raise
         except ApertonodoRedirectError:
             _LOGGER.warning("Blocked upstream redirect during stream proxy")

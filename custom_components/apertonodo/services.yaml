@@ -1,7 +1,15 @@
 play_search:
   fields:
     query:
-      required: true
+      required: false
+      selector:
+        text:
+    artist:
+      required: false
+      selector:
+        text:
+    title:
+      required: false
       selector:
         text:
     target_player:
@@ -14,6 +22,15 @@ play_search:
       default: false
       selector:
         boolean:
+    enqueue:
+      required: false
+      default: replace
+      selector:
+        select:
+          options:
+            - replace
+            - next
+            - add
     entry_id:
       required: false
       selector:
@@ -35,6 +52,15 @@ play_artist:
       default: false
       selector:
         boolean:
+    enqueue:
+      required: false
+      default: replace
+      selector:
+        select:
+          options:
+            - replace
+            - next
+            - add
     entry_id:
       required: false
       selector:
@@ -60,6 +86,15 @@ play_album:
       default: false
       selector:
         boolean:
+    enqueue:
+      required: false
+      default: replace
+      selector:
+        select:
+          options:
+            - replace
+            - next
+            - add
     entry_id:
       required: false
       selector:
@@ -85,6 +120,15 @@ play_playlist:
       default: false
       selector:
         boolean:
+    enqueue:
+      required: false
+      default: replace
+      selector:
+        select:
+          options:
+            - replace
+            - next
+            - add
     entry_id:
       required: false
       selector:
@@ -177,6 +221,15 @@ clear_queue:
       required: false
       selector:
         text:
+    stop_if_active:
+      required: false
+      default: false
+      selector:
+        boolean:
+    expected_session_id:
+      required: false
+      selector:
+        text:
 
 set_current_favorite:
   fields:
@@ -207,6 +260,10 @@ transfer_playback:
       selector:
         entity:
           domain: media_player
+    entry_id:
+      required: false
+      selector:
+        text:
     wake_remote:
       required: false
       selector:
@@ -215,5 +272,102 @@ transfer_playback:
     wake_mac:
       required: false
       example: "00:11:22:33:44:55"
+      selector:
+        text:
+    wake_broadcast:
+      required: false
+      example: "192.168.1.255"
+      selector:
+        text:
+    fallback_to_resume:
+      required: false
+      default: false
+      selector:
+        boolean:
+
+resume_playback:
+  fields:
+    target_player:
+      required: false
+      selector:
+        entity:
+          domain: media_player
+    entry_id:
+      required: false
+      selector:
+        text:
+    wake_remote:
+      required: false
+      selector:
+        entity:
+          domain: remote
+    wake_mac:
+      required: false
+      example: "00:11:22:33:44:55"
+      selector:
+        text:
+    wake_broadcast:
+      required: false
+      example: "192.168.1.255"
+      selector:
+        text:
+
+seek:
+  fields:
+    offset_seconds:
+      required: false
+      selector:
+        number:
+          min: -7200
+          max: 7200
+          step: 1
+          mode: box
+    position_seconds:
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 86400
+          step: 1
+          mode: box
+    target_player:
+      required: false
+      selector:
+        entity:
+          domain: media_player
+    entry_id:
+      required: false
+      selector:
+        text:
+
+set_repeat:
+  fields:
+    repeat:
+      required: true
+      selector:
+        select:
+          options:
+            - "off"
+            - "one"
+            - "all"
+    target_player:
+      required: false
+      selector:
+        entity:
+          domain: media_player
+    entry_id:
+      required: false
+      selector:
+        text:
+
+get_now_playing:
+  fields:
+    target_player:
+      required: false
+      selector:
+        entity:
+          domain: media_player
+    entry_id:
+      required: false
       selector:
         text:

@@ -9,8 +9,8 @@ import time
 from dataclasses import dataclass, field
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import ApertonodoApiClient, ApertonodoAuthError, ApertonodoError
@@ -46,6 +46,7 @@ class ApertonodoDomainData:
     views_registered: bool = False
     intents_registered: bool = False
     loaded_entries: set[str] = field(default_factory=set)
+    stop_unsub: CALLBACK_TYPE | None = None
 
 
 @dataclass
@@ -113,6 +114,13 @@ def _get_or_create_domain_data(hass: HomeAssistant) -> ApertonodoDomainData:
             queue_manager=QueueManager(hass),
         )
         hass.data[DOMAIN] = domain_data
+    if domain_data.stop_unsub is None:
+
+        async def _on_hass_stop(_event: Event) -> None:
+            domain_data.stop_unsub = None
+            await domain_data.queue_manager.async_shutdown()
+
+        domain_data.stop_unsub = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_hass_stop)
     return domain_data
 
 
@@ -194,6 +202,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if domain_data is not None:
             domain_data.loaded_entries.discard(entry.entry_id)
             if not domain_data.loaded_entries:
+                if domain_data.stop_unsub is not None:
+                    domain_data.stop_unsub()
+                    domain_data.stop_unsub = None
                 async_unregister_services(hass)
                 await domain_data.queue_manager.async_shutdown()
         entry.runtime_data = None

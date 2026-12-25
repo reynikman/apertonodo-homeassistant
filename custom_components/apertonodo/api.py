@@ -397,6 +397,7 @@ class ApertonodoApiClient:
         *,
         prepare: bool = False,
         prefer: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Resolve a track into a playable stream token."""
         payload: dict[str, Any] = {
@@ -409,7 +410,7 @@ class ApertonodoApiClient:
             "POST",
             "/v1/playback",
             json_body=payload,
-            timeout_s=PLAYBACK_TIMEOUT,
+            timeout_s=PLAYBACK_TIMEOUT if timeout_s is None else timeout_s,
         )
         if not isinstance(data, dict) or not data.get("token"):
             raise ApertonodoUnavailableError("Playback response missing token")

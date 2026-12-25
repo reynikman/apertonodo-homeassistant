@@ -105,6 +105,9 @@ async def test_llm_discovery_via_real_assist_api_and_zero_pii_in_openapi_schemas
         "apertonodo__play_podcast",
         "apertonodo__play_audiobook",
         "apertonodo__queue_control",
+        "apertonodo__seek",
+        "apertonodo__now_playing",
+        "apertonodo__transfer_playback",
     }
 
     # Export real OpenAPI JSON Schemas via probatio.to_openapi (actual format sent to LLMs).

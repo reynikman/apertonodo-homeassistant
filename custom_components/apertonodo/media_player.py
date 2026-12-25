@@ -21,6 +21,7 @@ from homeassistant.components.media_player import (
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
+    RepeatMode,
 )
 from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
 from homeassistant.components.media_source import async_browse_media as ms_browse_media
@@ -39,6 +40,7 @@ from homeassistant.const import (
     SERVICE_VOLUME_SET,
 )
 from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -46,7 +48,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import slugify
 
 from .acl import ensure_entry_access
-from .const import CONF_WRAPPED_PLAYERS, DOMAIN, SIGNAL_QUEUE_UPDATED
+from .const import CONF_WRAPPED_PLAYERS, DOMAIN, REPEAT_ALL, REPEAT_OFF, REPEAT_ONE, SIGNAL_QUEUE_UPDATED
+from .seek import get_pulsar_status, supports_seek
 from .services import async_play_media_source_identifier
 
 _DELEGATED_FEATURES = (
@@ -67,6 +70,7 @@ _WRAPPER_OWN_FEATURES = (
     | MediaPlayerEntityFeature.NEXT_TRACK
     | MediaPlayerEntityFeature.PREVIOUS_TRACK
     | MediaPlayerEntityFeature.SHUFFLE_SET
+    | MediaPlayerEntityFeature.REPEAT_SET
 )
 
 
@@ -189,7 +193,10 @@ class ApertonodoWrapperMediaPlayer(MediaPlayerEntity):
             if st is not None
             else MediaPlayerEntityFeature(0)
         )
-        return (target_feats & _DELEGATED_FEATURES) | _WRAPPER_OWN_FEATURES
+        feats = (target_feats & _DELEGATED_FEATURES) | _WRAPPER_OWN_FEATURES
+        if self.hass is not None and supports_seek(self.hass, self._target_entity_id):
+            feats |= MediaPlayerEntityFeature.SEEK
+        return feats
 
     @property
     def volume_level(self) -> float | None:
@@ -246,7 +253,26 @@ class ApertonodoWrapperMediaPlayer(MediaPlayerEntity):
         if self._foreign_queue_active():
             return None
         st = self._target_state()
-        return st.attributes.get(ATTR_MEDIA_POSITION) if st else None
+        pos = st.attributes.get(ATTR_MEDIA_POSITION) if st else None
+        if pos is not None:
+            return pos
+        if self._active_queue() is not None and self.hass is not None:
+            p_st = get_pulsar_status(self.hass, self._target_entity_id)
+            if p_st is not None and p_st.get("s") in ("play", "pause"):
+                p_pos = p_st.get("pos")
+                if isinstance(p_pos, (int, float)) and p_pos >= 0:
+                    return int(p_pos // 1000)
+        return None
+
+    @property
+    def repeat(self) -> RepeatMode:
+        q = self._active_queue()
+        if q is not None:
+            if q.repeat_mode == REPEAT_ONE:
+                return RepeatMode.ONE
+            if q.repeat_mode == REPEAT_ALL:
+                return RepeatMode.ALL
+        return RepeatMode.OFF
 
     @property
     def media_position_updated_at(self) -> Any:
@@ -349,9 +375,34 @@ class ApertonodoWrapperMediaPlayer(MediaPlayerEntity):
         await self._delegate(SERVICE_VOLUME_MUTE, {ATTR_MEDIA_VOLUME_MUTED: mute})
 
     async def async_media_seek(self, position: float) -> None:
+        if self._active_queue() is not None:
+            ensure_entry_access(self._entry, self._context)
+            res = await self._entry.runtime_data.queue_manager.async_seek(
+                self._target_entity_id,
+                position_seconds=position,
+                context=self._context,
+                only_entry_id=self._entry.entry_id,
+            )
+            if res.status != "confirmed":
+                raise HomeAssistantError(f"Seek failed ({res.status}): {res.reason or 'unconfirmed'}")
+            return
         if not await self._can_control_target():
             return
         await self._delegate("media_seek", {ATTR_MEDIA_SEEK_POSITION: position})
+
+    async def async_set_repeat(self, repeat: RepeatMode) -> None:
+        ensure_entry_access(self._entry, self._context)
+        mode_map = {
+            RepeatMode.OFF: REPEAT_OFF,
+            RepeatMode.ONE: REPEAT_ONE,
+            RepeatMode.ALL: REPEAT_ALL,
+        }
+        await self._entry.runtime_data.queue_manager.async_set_repeat(
+            self._target_entity_id,
+            mode_map.get(repeat, REPEAT_OFF),
+            context=self._context,
+            only_entry_id=self._entry.entry_id,
+        )
 
     async def async_media_next_track(self) -> None:
         ensure_entry_access(self._entry, self._context)
